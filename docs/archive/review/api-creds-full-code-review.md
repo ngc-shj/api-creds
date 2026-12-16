@@ -1,0 +1,57 @@
+# Code Review: api-creds-full
+Date: 2026-12-17
+Review round: 1
+Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
+
+## Changes from Previous Round
+Initial review. Ollama unavailable: no pre-screening, no seeds, manual dedup.
+
+## Merged Findings (deduplicated across experts)
+
+| ID | Sev | Sources | Title | Location |
+|----|-----|---------|-------|----------|
+| C1 | Critical | Sec F1, Func F5, Test T1 | Stored values / names not escaped or validated; `use`/`run`/`export`/sourced `eval` execute them as shell; sed replacement corrupts `& \ \|` | api-creds:1083-1088, 1198, 1203, 1298, 1323, 1360, 1145 |
+| C2 | Critical | Sec F3, Func F6 | SSH-agent mode: plaintext master key kept forever in `.master.key.bak`; signature is a public yes/no check, not key protection; `-Y verify -f <pub>` needs allowed_signers, `-V` is not verify — mode is unusable or unprotective | api-creds:299-307, 364-368, 433-449, 538 |
+| C3 | Critical | Sec F2 | Passphrase passed in argv (`-k`) to openssl, visible in `ps` | api-creds:145, 189 |
+| C4 | Critical | Func F1, Sec F15 | `authenticate` and errors print to stdout, so README's `eval $(api-creds use X)` never works in passphrase mode | api-creds:686, 700-709, 1177-1180 |
+| C5 | Critical (conditional) | Sec F4 | Passphrase verifier = single-round SHA-256 + 8-byte salt, `=` compare; offline oracle bypassing PBKDF2 | api-creds:87-94, 111-117, 148 |
+| M1 | Major | Func F8, Test T2, Sec F16 | `rotate-key`: key swapped before re-encrypt, returns 0 on failure (reproduced: data undecryptable), current passphrase not verified | api-creds:1397-1492 |
+| M2 | Major | Func F7 | SSH mode: missing salt/sig regenerates master key and overwrites `.bak`; no reset path | api-creds:728-731, 1784 |
+| M3 | Major | Sec F5, Func F17 | Plaintext master key is a fixed-path file ("in-memory only" comment is false); its existence = authenticated; trap installed late / clobbers user trap when sourced | api-creds:20, 194, 494, 681, 1819 |
+| M4 | Major | Sec F8, Func F4, F9 | Plaintext temp files not cleaned on error/signal (`run` failing command skips shred); `sed -i.bak` copy not shredded; `shred` missing on stock macOS aborts under `set -e` | api-creds:56-58, 1084, 1145, 1323-1327, 155 ff. |
+| M5 | Major | Sec F6 | PBKDF2 10000 iterations, hardcoded in 4 places | api-creds:142, 186, 822, 891 |
+| M6 | Major | Sec F7 | AES-CBC without MAC on data later eval'd | api-creds:142, 186, 821-828, 890-897 |
+| M7 | Major | Sec F9 | `reset` has no auth/confirmation; `.bak` key material kept forever; rotation never revokes old key | api-creds:1784-1813, 1422-1448 |
+| M8 | Major | Func F3 | `list`/`export` abort (pipefail) when store is empty; "No credentials" branch dead; temp file leaked | api-creds:1000-1014, 1359, 1386 |
+| M9 | Major | Func F2, Test T4 | Sourced mode: `use` does not export; `exit` kills user shell; `use` function referenced but not defined | api-creds:1198, 980, 1311, 1870 |
+| M10 | Major | Func F10 | Tab completion runs `list`, prompting invisibly | api-creds:1561, 1672 |
+| M11 | Major | Func F11 | `init_encryption` runs before every command incl. `completion`/help | api-creds:1816 |
+| M12 | Major | Func F12 | Failures reported as success; success printed before write | api-creds:1086-1113, 1150-1157, 1010, 1367 |
+| m1 | Minor | Func F13 | `get_passphrase` returns leading newline (changing it breaks existing passphrases) | api-creds:67 |
+| m2 | Minor | Func F14 | `stat -f %z \|\| stat -c %s` pollutes on Linux | api-creds:813 ff. |
+| m3 | Minor | Func F15, Test T5 | Dead code, `$?` checks bypassed by `set -e`, SC2145/SC2155, Japanese comments | api-creds:27-28, 462, 1317 |
+| m4 | Minor | Sec F10 | `ssh_config` sourced as code, written unquoted | api-creds:531-532, 660 |
+| m5 | Minor | Sec F11 | Log: names/commands/sizes, no control-char stripping | api-creds:36-53 |
+| m6 | Minor | Sec F12 | No `umask 077`; chmod after write | api-creds:33, 49-51 |
+| m7 | Minor | Sec F13 | Predictable `.sig` sibling in shared tmp | api-creds:249-251 |
+| m8 | Minor | Sec F14, Func F16 | README claims/drift (Strong Encryption, shred, unquoted eval, undocumented commands) | README.md |
+| m9 | Minor | Test T3 | BSD `mktemp -t` template semantics | api-creds:57 |
+| m10 | Minor | Test T6 | No smoke tests (informational; bats available locally) | — |
+
+## Orchestrator verification (R29)
+Opened and confirmed: `-k "${passphrase}"` at 145/189; plaintext `.bak` write at 367 and read at 440; `-Y verify -f "${pub_key}"` at 299 and `ssh-keygen -V` at 307; stdout `echo "Authentication required..."` at 686; raw `NAME="value"` write and sed interpolation at 1084/1088; `eval "${cred_line}"` without export at 1198. T2 (rotate-key data loss) and F5/T1 (quote breakage) were reproduced by experts in a sandboxed HOME.
+
+## Escalation
+Security F3 (= C2) flagged `escalate: true`. Not re-run on Opus: the finding is already Critical by perspective convergence with Functionality F6, and the remaining question is a design decision (redesign vs remove), deferred to the user.
+
+## Recurring Issue Check
+Preserved verbatim in each expert's raw output; summary of triggered rules:
+- Functionality: R3 (F3), R5 (F8), R16 (F9,F14), R18 (F10), R25 (F6), R29 (F16), R31 (reset), R38 (F7), R39 (F4,F9), R40 (F5), R41 (F6), R44 (F3,F4,F12), R47 (F5), R49 (F6), R55 (F5); others N/A.
+- Security: R2 (F6), R3 (F1), R5 (F8), R25 (F5), R31 (F9), R39 (F5,F8), R41 (F3), R47 (F1), R49 (F3,F5,F8,F14), R51 (F13), RS1 (F4), RS3 (F1), RS4 checked clean, RS5 (F6), RS6 (F1); others N/A.
+- Testing: R3, R16, R25, R38, R40, R41, R44, R50 observed; RT2 applied; RT1, RT3-RT11 N/A (no tests exist).
+
+## Environment Verification Report
+N/A — no environment constraints declared in Phase 1. ssh-agent paths were not executed by any expert.
+
+## Resolution Status
+Pending — awaiting user decision on fix scope (see conversation).

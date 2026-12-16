@@ -1,961 +1,1003 @@
 #!/bin/bash
 
-# AI API Credentials Manager
-# This script manages various AI API credentials and sets them as environment variables
-# with improved security features
+# api-creds - encrypted store for AI API credentials
+#
+# Storage format v2:
+#   .master.key.enc  "ACK2\n" + openssl enc (AES-256-CBC, PBKDF2-SHA256, WRAP_ITER)
+#                    of "MK_MARKER\n<base64 master key>\n", keyed by the passphrase.
+#                    The marker lets a wrong passphrase be detected without a
+#                    separate passphrase hash.
+#   credentials.enc  "ACv2:<hex HMAC-SHA256>\n" + openssl enc ciphertext keyed by
+#                    the master key (encrypt-then-MAC). The plaintext is
+#                    STORE_HEADER followed by one "NAME<TAB>base64(value)" line per
+#                    credential, so a value is never interpreted as shell code.
+#
+# Secrets never reach argv, the environment of a child, or a plaintext temp file:
+# passphrases and keys are handed to openssl through a pipe (-pass fd:3), and
+# decrypted data stays in shell variables.
 
-# Exit on error and undefined variables (but don't use for sourcing compatibility)
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    set -euo pipefail
+# --- Sourced use ------------------------------------------------------------
+# When sourced, run the real work in a child bash so nothing (functions, traps,
+# set -e, exit) leaks into the caller's shell; only `use` changes the caller's
+# environment, by evaluating the child's already-quoted export line.
+__api_creds_self=""
+if [ -n "${ZSH_VERSION:-}" ]; then
+    case "${ZSH_EVAL_CONTEXT:-}" in
+        *:file*) eval '__api_creds_self=${(%):-%x}' ;;
+        *) exec bash "$0" "$@" ;;
+    esac
+elif [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    __api_creds_self=${BASH_SOURCE[0]}
 fi
+if [ -n "${__api_creds_self}" ]; then
+    __api_creds_rc=0
+    case "${1:-}" in
+        use)
+            if __api_creds_out=$(bash "${__api_creds_self}" use "${2:-}"); then
+                eval "${__api_creds_out}"
+                echo "Set ${2} as environment variable." >&2
+            else
+                __api_creds_rc=$?
+            fi
+            ;;
+        "")
+            echo "Usage: source ${__api_creds_self} use <var_name>" >&2
+            __api_creds_rc=1
+            ;;
+        *)
+            bash "${__api_creds_self}" "$@" || __api_creds_rc=$?
+            ;;
+    esac
+    unset __api_creds_out __api_creds_self
+    eval "unset __api_creds_rc; return ${__api_creds_rc}"
+fi
+unset __api_creds_self
 
-# XDG compliant config paths
+set -euo pipefail
+umask 077
+
+PROG=$(basename "$0")
+
+# XDG compliant paths
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 CONFIG_DIR="${XDG_CONFIG_HOME}/api-creds"
 DATA_DIR="${XDG_DATA_HOME}/api-creds"
 STATE_DIR="${XDG_STATE_HOME}/api-creds"
-CRED_FILE="${CONFIG_DIR}/credentials.enc"  # Encrypted file
-KEY_FILE="${DATA_DIR}/.master.key"  # Master key file
-LOG_FILE="${STATE_DIR}/api-creds.log"  # Add logging
+CRED_FILE="${CONFIG_DIR}/credentials.enc"
+ENCRYPTED_KEY_FILE="${DATA_DIR}/.master.key.enc"
+# Holds a new wrapped key between the two renames of commit_store
+PENDING_KEY_FILE="${DATA_DIR}/.master.key.enc.new"
+NAMES_CACHE="${STATE_DIR}/names"  # credential names only, read by shell completion
+LOG_FILE="${STATE_DIR}/api-creds.log"
 
-# Create directories if they don't exist
-mkdir -p "${CONFIG_DIR}" "${DATA_DIR}" "${STATE_DIR}"
+# Pre-v2 artifacts, removed by migration
+LEGACY_MASTER_KEY_FILE="${DATA_DIR}/.master.key"
+LEGACY_HASH_FILE="${DATA_DIR}/.passphrase.hash"
+LEGACY_SSH_CONFIG="${CONFIG_DIR}/ssh_config"
+LEGACY_SSH_BACKUP="${DATA_DIR}/.master.key.bak"
+LEGACY_SSH_SALT="${DATA_DIR}/.master.salt"
+LEGACY_SSH_SIG="${DATA_DIR}/.master.key.sig"
 
-# Logging function with timestamps
+readonly WRAP_ITER=600000   # PBKDF2 for the passphrase (OWASP floor for PBKDF2-HMAC-SHA256)
+readonly DATA_ITER=10000    # the data key is 256 random bits; iterations add no strength
+readonly LEGACY_ITER=10000
+readonly MIN_PASS_LEN=8
+readonly KEY_MAGIC="ACK2"
+readonly CRED_MAGIC="ACv2:"
+readonly MK_MARKER="api-creds-mk-v2"
+readonly STORE_HEADER="# api-creds v2"
+readonly TAB=$'\t'
+readonly NAME_RE='^[A-Za-z_][A-Za-z0-9_]*$'
+readonly RECORD_RE="^[A-Za-z_][A-Za-z0-9_]*${TAB}[A-Za-z0-9+/]*={0,2}\$"
+readonly MASTER_KEY_RE='^[A-Za-z0-9+/]{43}=$'
+
+MASTER_KEY=""
+SESSION_PASS=""
+STORE_LEGACY=0
+HMAC_VERIFIED=0
+NEW_TEMP=""
+TMP_FILES=()
+
+# --- Output and logging -----------------------------------------------------
+
+info() { printf '%s\n' "$*" >&2; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+err() { printf 'Error: %s\n' "$*" >&2; }
+
 log() {
-    local level="$1"
-    local message="$2"
-    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-    echo "[${timestamp}] [${level}] ${message}" >> "${LOG_FILE}"
-    
-    # Only print warnings and errors to stderr
-    if [ "$level" = "WARNING" ] || [ "$level" = "ERROR" ]; then
-        echo "[${level}] ${message}" >&2
-    fi
+    [ -d "${STATE_DIR}" ] || return 0
+    local message=$2
+    message=${message//[$'\001'-$'\037']/?}
+    printf '[%s] [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "${message}" >> "${LOG_FILE}" 2>/dev/null || true
 }
 
-# Initialize log file with restricted permissions
-if [ ! -f "${LOG_FILE}" ]; then
-    touch "${LOG_FILE}"
-    chmod 600 "${LOG_FILE}"
-    log "INFO" "Log file created"
-fi
+# --- Files ------------------------------------------------------------------
 
-# Function to securely create temporary files
-create_secure_temp() {
-    mktemp -t "api-creds.XXXXXX"
-}
-
-# Initialize encryption if needed
-init_encryption() {
-    if [ ! -f "${KEY_FILE}" ]; then
-        log "INFO" "Initializing encryption"
-        
-        # Generate a random master key (Base64)
-        openssl rand -base64 32 > "${KEY_FILE}"
-        
-        # Set strict permissions
-        chmod 600 "${KEY_FILE}"
-        
-        log "INFO" "Encryption initialized with new key"
-    fi
-    
-    # Create credentials file if it doesn't exist
-    if [ ! -f "${CRED_FILE}" ]; then
-        touch "${CRED_FILE}"
-        chmod 600 "${CRED_FILE}"  # Restrict permissions for security
-        log "INFO" "Credentials file created"
-    fi
-}
-
-# Encrypt the credentials file
-encrypt_file() {
-    local input_file="$1"
-    local output_file="$2"
-    local temp_output
-    temp_output=$(create_secure_temp)
-    
-    # Debug
-    log "DEBUG" "Encrypt: Input file=${input_file}, Output file=${output_file}"
-    
-    if [ ! -f "${input_file}" ]; then
-        log "ERROR" "Input file does not exist: ${input_file}"
-        return 1
-    fi
-    
-    # Check if input file has content
-    if [ ! -s "${input_file}" ]; then
-        log "ERROR" "Input file is empty, nothing to encrypt"
-        return 1
-    fi
-    
-    # Debug
-    local input_size
-    input_size=$(stat -f %z "${input_file}" 2>/dev/null || stat -c %s "${input_file}")
-    log "DEBUG" "Input file size: ${input_size} bytes"
-    
-    # Use OpenSSL with consistent parameters
-    log "INFO" "Encrypting credentials with OpenSSL"
-    
-    # Explicitly set all parameters for consistency
-    local encrypt_error
-    encrypt_error=$(openssl enc -aes-256-cbc \
-        -e \
-        -pbkdf2 \
-        -iter 10000 \
-        -md sha256 \
-        -in "${input_file}" \
-        -out "${temp_output}" \
-        -pass file:"${KEY_FILE}" 2>&1)
-        
-    local encrypt_status=$?
-    
-    if [ $encrypt_status -ne 0 ]; then
-        log "ERROR" "Encryption failed with status $encrypt_status: ${encrypt_error}"
-        if [ -f "${temp_output}" ]; then
-            shred -u "${temp_output}"
+# Best-effort overwrite before unlinking: on copy-on-write filesystems and SSDs
+# the old blocks may survive, so this is hygiene, not a guarantee.
+secure_rm() {
+    local f
+    for f in "$@"; do
+        [ -e "${f}" ] || [ -L "${f}" ] || continue
+        if command -v shred >/dev/null 2>&1 && shred -u "${f}" 2>/dev/null; then
+            continue
         fi
-        return 1
-    fi
-    
-    # Verify encryption was successful by checking output file size
-    if [ ! -s "${temp_output}" ]; then
-        log "ERROR" "Encryption produced empty file"
-        if [ -f "${temp_output}" ]; then
-            shred -u "${temp_output}"
+        if command -v gshred >/dev/null 2>&1 && gshred -u "${f}" 2>/dev/null; then
+            continue
         fi
-        return 1
-    fi
-    
-    # Debug output file
-    local output_size
-    output_size=$(stat -f %z "${temp_output}" 2>/dev/null || stat -c %s "${temp_output}")
-    log "DEBUG" "Encrypted file size: ${output_size} bytes"
-    
-    # Move the temp file to the actual output file
-    log "DEBUG" "Moving encrypted file to final destination"
-    mv "${temp_output}" "${output_file}"
-    
-    # Secure the encrypted file
-    chmod 600 "${output_file}"
-    
-    log "INFO" "Encryption successful: input size ${input_size} bytes, output size ${output_size} bytes"
-    
-    return 0
+        rm -f "${f}"
+    done
 }
 
-# Decrypt the credentials file
-decrypt_file() {
-    local input_file="$1"
-    local output_file="$2"
-    
-    # If the input file doesn't exist or is empty, create an empty output file
-    if [ ! -f "${input_file}" ] || [ ! -s "${input_file}" ]; then
-        log "INFO" "Credentials file is empty or does not exist, creating new one"
-        echo "# AI API Credentials file - encrypted when not in use" > "${output_file}"
+cleanup() {
+    if [ ${#TMP_FILES[@]} -gt 0 ]; then
+        secure_rm "${TMP_FILES[@]}"
+    fi
+    MASTER_KEY=""
+    SESSION_PASS=""
+}
+
+# Creates a temp file next to $1 (same filesystem, so mv is atomic) and stores
+# its path in NEW_TEMP; not a $(...) helper, so the cleanup registration sticks.
+new_temp() {
+    NEW_TEMP=$(mktemp "$1.XXXXXX") || { err "Cannot create a temporary file next to $1"; return 1; }
+    TMP_FILES+=("${NEW_TEMP}")
+}
+
+ensure_dirs() {
+    local dir
+    for dir in "${CONFIG_DIR}" "${DATA_DIR}" "${STATE_DIR}"; do
+        mkdir -p "${dir}" || { err "Cannot create ${dir}"; return 1; }
+        if [ ! -O "${dir}" ]; then
+            err "${dir} is not owned by you; refusing to use it."
+            return 1
+        fi
+        chmod 700 "${dir}"
+    done
+    if [ -f "${LOG_FILE}" ]; then
+        chmod 600 "${LOG_FILE}"
+    fi
+}
+
+# --- Crypto primitives ------------------------------------------------------
+
+to_hex() { od -An -v -tx1 | tr -d ' \n'; }
+
+# aes -e|-d PASS ITER: stdin -> stdout. PASS goes through a pipe on fd 3.
+aes() {
+    openssl enc -aes-256-cbc "$1" -pbkdf2 -iter "$3" -md sha256 -pass fd:3 3< <(printf '%s\n' "$2")
+}
+
+# HMAC-SHA256 (RFC 2104) of stdin, keyed by hex KEY of at most one block.
+# Built from openssl dgst because every openssl HMAC CLI takes the key in argv.
+hmac_sha256() {
+    local key_hex=$1 ipad="" opad="" chunk byte i
+    local hex_re='^([0-9a-f][0-9a-f])*$'
+    if [ ${#key_hex} -gt 128 ] || [[ ! ${key_hex} =~ ${hex_re} ]]; then
+        return 1
+    fi
+    for (( i = 0; i < 128; i += 2 )); do
+        chunk=${key_hex:i:2}
+        byte=$(( 16#${chunk:-00} ))
+        printf -v chunk '\\x%02x' $(( byte ^ 0x36 ))
+        ipad+=${chunk}
+        printf -v chunk '\\x%02x' $(( byte ^ 0x5c ))
+        opad+=${chunk}
+    done
+    # shellcheck disable=SC2059  # the pads are \xHH escape strings by design
+    { printf "${opad}"; { printf "${ipad}"; cat; } | openssl dgst -sha256 -binary; } \
+        | openssl dgst -sha256 -binary | to_hex
+}
+
+# Known-answer test (RFC 4231 test case 2) before the first MAC is trusted.
+hmac_selftest() {
+    [ "${HMAC_VERIFIED}" = 1 ] && return 0
+    local got
+    got=$(printf 'what do ya want for nothing?' | hmac_sha256 4a656665) || got=""
+    if [ "${got}" != "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" ]; then
+        err "HMAC self-test failed (openssl, od or printf misbehaves); refusing to continue."
+        return 1
+    fi
+    HMAC_VERIFIED=1
+}
+
+derive_mac_key() {
+    printf 'api-creds mac v2' | hmac_sha256 "$(printf '%s' "$1" | to_hex)"
+}
+
+# Compares two MACs through a second, randomly keyed HMAC so the comparison
+# time does not depend on where the inputs differ.
+ct_equal() {
+    local r a b
+    r=$(openssl rand -hex 32) || return 1
+    a=$(printf '%s' "$1" | hmac_sha256 "${r}") || return 1
+    b=$(printf '%s' "$2" | hmac_sha256 "${r}") || return 1
+    [ "${a}" = "${b}" ]
+}
+
+is_valid_name() { [[ $1 =~ ${NAME_RE} ]]; }
+is_master_key() { [[ $1 =~ ${MASTER_KEY_RE} ]]; }
+
+# --- Passphrases ------------------------------------------------------------
+
+get_passphrase() {
+    local passphrase=""
+    if ! IFS= read -r -s -p "$1 " passphrase && [ -z "${passphrase}" ]; then
+        echo >&2
+        err "No passphrase entered."
+        return 1
+    fi
+    echo >&2
+    if [ -z "${passphrase}" ]; then
+        err "Empty passphrase is not allowed."
+        return 1
+    fi
+    printf '%s\n' "${passphrase}"
+}
+
+new_passphrase() {
+    local p1 p2
+    p1=$(get_passphrase "$1") || return 1
+    if [ ${#p1} -lt ${MIN_PASS_LEN} ]; then
+        err "Passphrase must be at least ${MIN_PASS_LEN} characters."
+        return 1
+    fi
+    p2=$(get_passphrase "Confirm passphrase:") || return 1
+    if [ "${p1}" != "${p2}" ]; then
+        err "Passphrases do not match."
+        return 1
+    fi
+    printf '%s\n' "${p1}"
+}
+
+# --- Master key wrapping ----------------------------------------------------
+
+key_file_is_legacy() { [ "$(head -c ${#KEY_MAGIC} "$1")" != "${KEY_MAGIC}" ]; }
+
+wrap_key_to() {
+    local key=$1 pass=$2 out=$3
+    {
+        printf '%s\n' "${KEY_MAGIC}"
+        printf '%s\n%s\n' "${MK_MARKER}" "${key}" | aes -e "${pass}" "${WRAP_ITER}"
+    } > "${out}" 2>/dev/null
+}
+
+# unwrap_key FILE PASS -> master key on stdout
+unwrap_key() {
+    local file=$1 pass=$2 plain key trimmed
+    if ! key_file_is_legacy "${file}"; then
+        plain=$(tail -c +$(( ${#KEY_MAGIC} + 2 )) "${file}" | aes -d "${pass}" "${WRAP_ITER}" 2>/dev/null) || return 1
+        [ "${plain%%$'\n'*}" = "${MK_MARKER}" ] || return 1
+        key=${plain#*$'\n'}
+    else
+        # v1 read the passphrase with IFS word trimming and captured a leading
+        # newline along with it, then passed it in argv (-k). Reproduce that
+        # exact string, but hand it over through the environment of openssl
+        # (owner-readable only) instead of argv; it cannot go through fd 3
+        # because openssl reads only the first line there.
+        trimmed=${pass#"${pass%%[![:space:]]*}"}
+        trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+        key=$(API_CREDS_LEGACY_PASS=$'\n'"${trimmed}" openssl enc -aes-256-cbc -pbkdf2 \
+            -iter "${LEGACY_ITER}" -d -in "${file}" -pass env:API_CREDS_LEGACY_PASS 2>/dev/null) || return 1
+    fi
+    is_master_key "${key}" || return 1
+    printf '%s\n' "${key}"
+}
+
+# --- Credential store -------------------------------------------------------
+
+cred_mac_ok() {
+    local file=$1 key=$2 mac_key stored actual
+    [ "$(head -c ${#CRED_MAGIC} "${file}")" = "${CRED_MAGIC}" ] || return 1
+    hmac_selftest || return 1
+    mac_key=$(derive_mac_key "${key}") || return 1
+    stored=$(head -n 1 "${file}")
+    stored=${stored#"${CRED_MAGIC}"}
+    actual=$(tail -c +$(( ${#CRED_MAGIC} + 66 )) "${file}" | hmac_sha256 "${mac_key}") || return 1
+    ct_equal "${stored}" "${actual}"
+}
+
+validate_store_text() {
+    local line first=1
+    while IFS= read -r line; do
+        if [ ${first} = 1 ]; then
+            [ "${line}" = "${STORE_HEADER}" ] || return 1
+            first=0
+            continue
+        fi
+        [[ ${line} =~ ${RECORD_RE} ]] || return 1
+    done < <(printf '%s\n' "$1")
+}
+
+# v1 stored NAME="value" with no escaping; strip exactly one pair of quotes.
+convert_legacy_text() {
+    local line name value b64 out=${STORE_HEADER}
+    while IFS= read -r line; do
+        case "${line}" in
+            ""|"#"*) continue ;;
+        esac
+        name=${line%%=*}
+        value=${line#*=}
+        value=${value#\"}
+        value=${value%\"}
+        if ! is_valid_name "${name}" || [ "${name}" = "${line}" ]; then
+            warn "Skipping an unusable legacy entry with an invalid name."
+            continue
+        fi
+        b64=$(printf '%s' "${value}" | openssl base64 -A) || return 1
+        out+=$'\n'"${name}${TAB}${b64}"
+    done < <(printf '%s\n' "$1")
+    printf '%s\n' "${out}"
+}
+
+# decrypt_creds FILE KEY ALLOW_LEGACY -> store text on stdout
+decrypt_creds() {
+    local file=$1 key=$2 allow_legacy=$3 text
+    if [ ! -s "${file}" ]; then
+        printf '%s\n' "${STORE_HEADER}"
         return 0
     fi
-    
-    log "INFO" "Decrypting credentials"
-    
-    # Use OpenSSL to decrypt with error capture - using same parameters as encryption
-    local decrypt_error
-    decrypt_error=$(openssl enc -aes-256-cbc \
-        -d \
-        -pbkdf2 \
-        -iter 10000 \
-        -md sha256 \
-        -in "${input_file}" \
-        -out "${output_file}" \
-        -pass file:"${KEY_FILE}" 2>&1)
-        
-    local decrypt_status=$?
-    if [ $decrypt_status -ne 0 ]; then
-        log "ERROR" "Decryption failed with status $decrypt_status: ${decrypt_error}"
-        echo "# Decryption failed - credentials file or key may be corrupted" > "${output_file}"
-        return 1
-    fi
-    
-    return 0
-}
-
-# Display usage information
-usage() {
-    cat << EOF
-AI API Credentials Manager (Security Enhanced Version)
-Usage:
-  $(basename "$0") list                     - List all registered credentials
-  $(basename "$0") add <var_name> <value>   - Add a new credential
-  $(basename "$0") remove <var_name>        - Remove a credential
-  $(basename "$0") use <var_name>           - Set specified credential as environment variable
-  $(basename "$0") run <var_name(s)> <cmd>  - Run command with one or more credentials
-  $(basename "$0") export                   - Display commands to export all credentials
-  $(basename "$0") completion [shell]       - Setup tab completion (bash or zsh)
-  $(basename "$0") rotate-key               - Rotate encryption key (recommended periodically)
-
-Examples:
-  $(basename "$0") add OPENAI_API_KEY sk-abcdef123456
-  $(basename "$0") add HUGGING_FACE_HUB_TOKEN hf_ghijkl789012
-  $(basename "$0") add OPENAI_ORGANIZATION org-mnopqr345678
-  $(basename "$0") use OPENAI_API_KEY
-  $(basename "$0") run OPENAI_API_KEY python my_script.py
-  $(basename "$0") run OPENAI_API_KEY OPENAI_ORGANIZATION python my_script.py
-EOF
-    exit 1
-}
-
-# List all credentials
-list_creds() {
-    log "INFO" "Listing credentials"
-    local temp_file
-    temp_file=$(create_secure_temp)
-    
-    # Decrypt the credentials file
-    if decrypt_file "${CRED_FILE}" "${temp_file}"; then
-        echo "Registered credentials:"
-        if [ -s "${temp_file}" ]; then
-            grep -v -e "^#" -e "^$" "${temp_file}" | while IFS= read -r line; do
-                # Extract variable name but not the value
-                var_name=$(echo "${line}" | cut -d= -f1)
-                echo "  ${var_name}"
-            done
-        else
-            echo "  No credentials registered."
-        fi
-    else
-        echo "  No credentials registered or unable to decrypt credentials file."
-    fi
-    
-    # Securely remove the temporary file
-    shred -u "${temp_file}"
-}
-
-# Add a new credential
-add_cred() {
-    # Check for required variable name
-    if [ -z "${1:-}" ]; then
-        log "ERROR" "Missing variable name"
-        echo "Error: Please specify variable name."
-        usage
-    fi
-    
-    local var_name="$1"
-    local value=""
-    local temp_file
-    temp_file=$(create_secure_temp)
-    
-    # If second argument is provided, use it (legacy mode)
-    # Otherwise, prompt for secure input
-    if [ -n "${2:-}" ]; then
-        log "WARNING" "Using command line arguments for API keys may expose them in shell history"
-        echo "WARNING: Adding API keys via command line arguments leaves them in your shell history!"
-        echo "Consider using the interactive mode instead (omit the key value)."
-        value="$2"
-    else
-        # Interactive secure input mode
-        echo "Enter value for ${var_name} (input will not be displayed):"
-        read -r -s value  # -s flag hides the input
-        echo  # Add a newline after hidden input
-        
-        # Verify non-empty input
-        if [ -z "$value" ]; then
-            log "ERROR" "Empty credential value provided"
-            echo "Error: Empty value provided. Credential not added."
-            shred -u "${temp_file}"
+    if [ "$(head -c ${#CRED_MAGIC} "${file}")" = "${CRED_MAGIC}" ]; then
+        if ! cred_mac_ok "${file}" "${key}"; then
+            err "Integrity check failed: ${file} was modified or does not belong to this master key."
             return 1
         fi
-    fi
-    
-    log "INFO" "Adding credential for ${var_name}"
-    
-    # Decrypt the credentials file or create new if needed
-    log "INFO" "Preparing credentials file"
-    if [ ! -s "${CRED_FILE}" ]; then
-        # File doesn't exist or is empty - create new file
-        echo "# AI API Credentials file - encrypted when not in use" > "${temp_file}"
-        echo "# Created: $(date)" >> "${temp_file}" 
-        echo "# Warning: Do not edit this file directly" >> "${temp_file}"
-        echo "" >> "${temp_file}"
-        log "INFO" "Created new credentials file"
-    else
-        # Decrypt existing file
-        if ! decrypt_file "${CRED_FILE}" "${temp_file}"; then
-            log "ERROR" "Failed to decrypt existing credentials"
-            echo "Error: Could not access existing credentials. Check your encryption setup."
-            shred -u "${temp_file}"
+        text=$(tail -c +$(( ${#CRED_MAGIC} + 66 )) "${file}" | aes -d "${key}" "${DATA_ITER}" 2>/dev/null) || {
+            err "Failed to decrypt ${file}."
+            return 1
+        }
+        if ! validate_store_text "${text}"; then
+            err "${file} decrypted to an unexpected format."
             return 1
         fi
-    fi
-    
-    # Update if already exists
-    if grep -q "^${var_name}=" "${temp_file}" 2>/dev/null; then
-        sed -i.bak "s|^${var_name}=.*|${var_name}=\"${value}\"|" "${temp_file}" && rm -f "${temp_file}.bak"
-        log "INFO" "Updated credential for ${var_name}"
-        echo "Updated credential for ${var_name}."
-    else
-        echo "${var_name}=\"${value}\"" >> "${temp_file}"
-        log "INFO" "Added credential for ${var_name}"
-        echo "Added credential for ${var_name}."
-    fi
-    
-    # Double check the temp file has content
-    if [ ! -s "${temp_file}" ]; then
-        log "ERROR" "Temp file is empty after adding credential - cannot proceed with encryption"
-        echo "Error: Failed to add credential due to file system error."
-        shred -u "${temp_file}"
-        return 1
-    fi
-    
-    # Show debug info about the temp file
-    local temp_size
-    temp_size=$(stat -f %z "${temp_file}" 2>/dev/null || stat -c %s "${temp_file}")
-    log "DEBUG" "Temp file size before encryption: ${temp_size} bytes"
-    
-    # Encrypt the credentials
-    log "INFO" "Encrypting updated credentials"
-    if encrypt_file "${temp_file}" "${CRED_FILE}"; then
-        log "INFO" "Encryption completed successfully"
-    else
-        log "ERROR" "Failed to encrypt credentials"
-        echo "Warning: Credential was added but encryption failed. Your credential may not be secure."
-    fi
-    
-    # Securely remove the temporary file
-    shred -u "${temp_file}"
-}
-
-# Remove a credential
-remove_cred() {
-    if [ -z "${1:-}" ]; then
-        log "ERROR" "Missing variable name to remove"
-        echo "Error: Please specify the variable name to remove."
-        usage
-    fi
-    
-    local var_name="$1"
-    local temp_file
-    temp_file=$(create_secure_temp)
-    
-    log "INFO" "Removing credential for ${var_name}"
-    
-    # Decrypt the credentials file
-    if decrypt_file "${CRED_FILE}" "${temp_file}"; then
-        if grep -q "^${var_name}=" "${temp_file}" 2>/dev/null; then
-            sed -i.bak "/^${var_name}=/d" "${temp_file}" && rm -f "${temp_file}.bak"
-            log "INFO" "Removed credential for ${var_name}"
-            echo "Removed credential for ${var_name}."
-            
-            # Encrypt and save the updated credentials
-            encrypt_file "${temp_file}" "${CRED_FILE}"
-        else
-            log "WARNING" "No credential registered for ${var_name}"
-            echo "Error: No credential registered for ${var_name}."
-        fi
-    else
-        log "ERROR" "Failed to decrypt credentials file"
-        echo "Error: Failed to access credentials."
-    fi
-    
-    # Securely remove the temporary file
-    shred -u "${temp_file}"
-}
-
-# Set specified credential as environment variable
-use_cred() {
-    if [ -z "${1:-}" ]; then
-        log "ERROR" "Missing variable name to use"
-        echo "Error: Please specify the credential variable name to use." >&2
-        # Don't call usage when being sourced as it will exit the shell
-        if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-            usage
-        fi
-        return 1
-    fi
-    
-    local var_name="$1"
-    local temp_file
-    temp_file=$(create_secure_temp)
-    
-    log "INFO" "Setting ${var_name} as environment variable"
-    
-    # Decrypt the credentials file
-    if decrypt_file "${CRED_FILE}" "${temp_file}"; then
-        if grep -q "^${var_name}=" "${temp_file}" 2>/dev/null; then
-            # Extract the credential value
-            cred_line=$(grep "^${var_name}=" "${temp_file}")
-            
-            # Check if script is being sourced
-            if [ "${BASH_SOURCE[0]}" != "$0" ]; then
-                # Script is being sourced, can directly modify environment
-                eval "${cred_line}"
-                log "INFO" "Successfully set ${var_name} as environment variable (sourced mode)"
-                echo "Set ${var_name} as environment variable."
-            else
-                # Script is not sourced, output for eval
-                echo "export ${cred_line}"
-                log "INFO" "Outputting export command for ${var_name}"
-            fi
-        else
-            log "WARNING" "No credential registered for ${var_name}"
-            echo "Error: No credential registered for ${var_name}." >&2
-            if [ -f "${temp_file}" ]; then
-                shred -u "${temp_file}"
-            fi
+        printf '%s\n' "${text}"
+    elif [ "${allow_legacy}" = 1 ]; then
+        text=$(aes -d "${key}" "${LEGACY_ITER}" < "${file}" 2>/dev/null) || {
+            err "Failed to decrypt the legacy credentials file ${file}."
             return 1
-        fi
+        }
+        convert_legacy_text "${text}"
     else
-        log "ERROR" "Failed to decrypt credentials file"
-        echo "Error: Failed to access credentials." >&2
-        if [ -f "${temp_file}" ]; then
-            shred -u "${temp_file}"
-        fi
+        # A v2 master key with a v1 credentials file means the file was replaced
+        # by an older copy; v1 has no integrity check, so do not trust it.
+        err "${file} is in the legacy unauthenticated format but the store is already upgraded; refusing to read it."
         return 1
     fi
-    
-    # Securely remove the temporary file
-    if [ -f "${temp_file}" ]; then
-        shred -u "${temp_file}"
-    fi
-    
-    return 0
 }
 
-# Run command with specified credentials
-run_with_multiple_creds() {
-    if [ -z "${1:-}" ]; then
-        log "ERROR" "No credentials or command specified"
-        echo "Error: Please specify at least one credential and a command."
-        usage
+encrypt_creds_to() {
+    local text=$1 key=$2 out=$3 mac_key ct mac
+    hmac_selftest || return 1
+    mac_key=$(derive_mac_key "${key}") || return 1
+    new_temp "${CRED_FILE}" || return 1
+    ct=${NEW_TEMP}
+    printf '%s\n' "${text}" | aes -e "${key}" "${DATA_ITER}" > "${ct}" 2>/dev/null || return 1
+    mac=$(hmac_sha256 "${mac_key}" < "${ct}") || return 1
+    [ ${#mac} -eq 64 ] || return 1
+    { printf '%s%s\n' "${CRED_MAGIC}" "${mac}"; cat "${ct}"; } > "${out}" || return 1
+    secure_rm "${ct}"
+}
+
+cred_get() {
+    local line
+    while IFS= read -r line; do
+        if [ "${line%%"${TAB}"*}" = "$2" ]; then
+            printf '%s' "${line#*"${TAB}"}" | openssl base64 -d -A
+            return
+        fi
+    done < <(printf '%s\n' "$1")
+    return 1
+}
+
+cred_names() {
+    local line
+    while IFS= read -r line; do
+        case "${line}" in
+            *"${TAB}"*) printf '%s\n' "${line%%"${TAB}"*}" ;;
+        esac
+    done < <(printf '%s\n' "$1")
+}
+
+# cred_put TEXT NAME [VALUE]: replace or append NAME; without VALUE, delete it.
+cred_put() {
+    local name=$2 line b64="" out=${STORE_HEADER} found=0
+    if [ $# -ge 3 ]; then
+        b64=$(printf '%s' "$3" | openssl base64 -A) || return 1
     fi
-    
-    log "INFO" "Running command with credentials"
-    
-    # Build environment string
-    local env_string=""
-    local creds=()
-    local cmd_start=0
-    local missing_creds=0
-    local temp_file
-    temp_file=$(create_secure_temp)
-    
-    # Decrypt the credentials file
-    if ! decrypt_file "${CRED_FILE}" "${temp_file}"; then
-        log "ERROR" "Failed to decrypt credentials file"
-        echo "Error: Failed to access credentials."
-        shred -u "${temp_file}"
+    while IFS= read -r line; do
+        case "${line}" in
+            *"${TAB}"*) ;;
+            *) continue ;;
+        esac
+        if [ "${line%%"${TAB}"*}" = "${name}" ]; then
+            [ $# -ge 3 ] || continue
+            line="${name}${TAB}${b64}"
+            found=1
+        fi
+        out+=$'\n'"${line}"
+    done < <(printf '%s\n' "$1")
+    if [ $# -ge 3 ] && [ ${found} = 0 ]; then
+        out+=$'\n'"${name}${TAB}${b64}"
+    fi
+    printf '%s\n' "${out}"
+}
+
+update_names_cache() {
+    # Completion convenience only; a failed write must not fail the command.
+    cred_names "$1" > "${NAMES_CACHE}" 2>/dev/null || true
+}
+
+read_store() {
+    decrypt_creds "${CRED_FILE}" "${MASTER_KEY}" "${STORE_LEGACY}"
+}
+
+write_store() {
+    local text=$1 tmp
+    new_temp "${CRED_FILE}" || return 1
+    tmp=${NEW_TEMP}
+    encrypt_creds_to "${text}" "${MASTER_KEY}" "${tmp}" || { err "Failed to encrypt credentials."; return 1; }
+    mv -f "${tmp}" "${CRED_FILE}" || return 1
+    update_names_cache "${text}"
+}
+
+# commit_store KEY PASS TEXT: atomically switch to (KEY wrapped by PASS, TEXT).
+# Order: wrapped key -> PENDING, credentials -> CRED_FILE, PENDING -> key file.
+# finish_pending_commit completes or discards an interruption between steps.
+commit_store() {
+    local key=$1 pass=$2 text=$3 cred_tmp key_tmp check
+    new_temp "${CRED_FILE}" || return 1
+    cred_tmp=${NEW_TEMP}
+    encrypt_creds_to "${text}" "${key}" "${cred_tmp}" || { err "Failed to encrypt credentials."; return 1; }
+    check=$(decrypt_creds "${cred_tmp}" "${key}" 0) || return 1
+    if [ "${check}" != "${text}" ]; then
+        err "Re-encrypted credentials do not read back identically; nothing was changed."
         return 1
     fi
-    
-    # Parse arguments to find credential names
-    for (( i=1; i<=$#; i++ )); do
-        local arg="${!i}"
-        if grep -q "^${arg}=" "${temp_file}" 2>/dev/null; then
-            creds+=("$arg")
-        else
-            cmd_start=$i
+    new_temp "${ENCRYPTED_KEY_FILE}" || return 1
+    key_tmp=${NEW_TEMP}
+    wrap_key_to "${key}" "${pass}" "${key_tmp}" || { err "Failed to encrypt the master key."; return 1; }
+    check=$(unwrap_key "${key_tmp}" "${pass}") || check=""
+    if [ "${check}" != "${key}" ]; then
+        err "The new master key file does not read back; nothing was changed."
+        return 1
+    fi
+    mv -f "${key_tmp}" "${PENDING_KEY_FILE}" || return 1
+    mv -f "${cred_tmp}" "${CRED_FILE}" || return 1
+    mv -f "${PENDING_KEY_FILE}" "${ENCRYPTED_KEY_FILE}" || return 1
+    MASTER_KEY=${key}
+    SESSION_PASS=${pass}
+    STORE_LEGACY=0
+    update_names_cache "${text}"
+}
+
+finish_pending_commit() {
+    [ -f "${PENDING_KEY_FILE}" ] || return 0
+    local new_key
+    if new_key=$(unwrap_key "${PENDING_KEY_FILE}" "${SESSION_PASS}") \
+        && { [ ! -s "${CRED_FILE}" ] || cred_mac_ok "${CRED_FILE}" "${new_key}"; }; then
+        mv -f "${PENDING_KEY_FILE}" "${ENCRYPTED_KEY_FILE}" || return 1
+        MASTER_KEY=${new_key}
+        STORE_LEGACY=0
+        info "Completed an interrupted key update."
+        log "WARNING" "Completed an interrupted key update"
+    else
+        rm -f "${PENDING_KEY_FILE}"
+        info "Discarded an incomplete key update; the previous key is still in use."
+        log "WARNING" "Discarded an incomplete key update"
+    fi
+}
+
+# --- Setup, unlock and migration --------------------------------------------
+
+legacy_ssh_enabled() {
+    [ -f "${LEGACY_SSH_CONFIG}" ] && grep -qx 'ssh_agent=enabled' "${LEGACY_SSH_CONFIG}"
+}
+
+initialise_store() {
+    local pass key
+    info "Initial setup: creating an encrypted master key."
+    pass=$(new_passphrase "Create a passphrase for encrypting your API credentials:") || return 1
+    key=$(openssl rand -base64 32) || return 1
+    commit_store "${key}" "${pass}" "${STORE_HEADER}" || return 1
+    log "INFO" "Store initialised"
+    info "Master key created and encrypted."
+}
+
+migrate_legacy_store() {
+    local text backups
+    info "Upgrading the credential store to format v2 (stronger key derivation, integrity check)..."
+    text=$(decrypt_creds "${CRED_FILE}" "${MASTER_KEY}" 1) || return 1
+    commit_store "${MASTER_KEY}" "${SESSION_PASS}" "${text}" || return 1
+    secure_rm "${LEGACY_HASH_FILE}"
+    log "INFO" "Store upgraded to v2"
+    info "Upgrade complete."
+    backups=$(ls "${ENCRYPTED_KEY_FILE}".*.bak "${LEGACY_SSH_SIG}".*.bak "${LEGACY_SSH_SALT}".*.bak 2>/dev/null || true)
+    if [ -n "${backups}" ]; then
+        info "Old key backups from previous rotations still exist and still open old copies of your data:"
+        info "${backups}"
+        info "Delete them once you no longer need them."
+    fi
+}
+
+# SSH-Agent mode kept the master key in plaintext (.master.key.bak) and used the
+# signature only as a yes/no check, so it protected nothing. Move such a store
+# to passphrase protection and destroy the plaintext key.
+migrate_ssh_mode() {
+    local key="" candidate src pass text
+    for src in "${LEGACY_SSH_BACKUP}" "${LEGACY_MASTER_KEY_FILE}"; do
+        [ -f "${src}" ] || continue
+        candidate=$(head -n 1 "${src}")
+        if is_master_key "${candidate}"; then
+            key=${candidate}
             break
         fi
     done
-    
-    if [ ${#creds[@]} -eq 0 ]; then
-        log "ERROR" "No valid credentials specified"
-        echo "Error: No valid credentials specified."
-        shred -u "${temp_file}"
-        usage
+    if [ -z "${key}" ]; then
+        err "SSH-Agent mode is no longer supported, and its master key (${LEGACY_SSH_BACKUP}) is missing or invalid."
+        err "The stored credentials cannot be recovered. Run '${PROG} reset' to start over."
+        return 1
     fi
-    
-    if [ $cmd_start -eq 0 ] || [ $cmd_start -gt $# ]; then
-        log "ERROR" "No command specified after credentials"
-        echo "Error: No command specified after credentials."
-        shred -u "${temp_file}"
-        usage
+    info "SSH-Agent mode has been removed: it kept your master key unencrypted on disk."
+    info "Your credentials will now be protected by a passphrase."
+    pass=$(new_passphrase "Create a passphrase for encrypting your API credentials:") || return 1
+    text=$(decrypt_creds "${CRED_FILE}" "${key}" 1) || return 1
+    commit_store "${key}" "${pass}" "${text}" || return 1
+    secure_rm "${LEGACY_SSH_BACKUP}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_SALT}" \
+        "${LEGACY_SSH_SIG}" "${LEGACY_HASH_FILE}" "${LEGACY_SSH_CONFIG}"
+    log "INFO" "Migrated from SSH-Agent mode"
+    info "Migration complete; the unencrypted master key was deleted."
+}
+
+unlock() {
+    local pass key
+    info "Authentication required to access your API credentials."
+    pass=$(get_passphrase "Enter your passphrase:") || return 1
+    if ! key=$(unwrap_key "${ENCRYPTED_KEY_FILE}" "${pass}"); then
+        log "WARNING" "Authentication failed"
+        err "Invalid passphrase."
+        return 1
     fi
-    
-    # Build environment file
-    echo "Using the following credentials:"
-    local env_file
-    env_file=$(create_secure_temp)
-    
-    for cred in "${creds[@]}"; do
-        if grep -q "^${cred}=" "${temp_file}" 2>/dev/null; then
-            local cred_line
-            cred_line=$(grep "^${cred}=" "${temp_file}")
-            echo "export ${cred_line}" >> "${env_file}"
-            echo "  - ${cred}: [value masked]"
+    MASTER_KEY=${key}
+    SESSION_PASS=${pass}
+    if key_file_is_legacy "${ENCRYPTED_KEY_FILE}"; then
+        STORE_LEGACY=1
+    fi
+    finish_pending_commit || return 1
+    if [ "${STORE_LEGACY}" = 1 ]; then
+        migrate_legacy_store || return 1
+    fi
+    log "INFO" "Authentication successful"
+}
+
+ensure_store() {
+    [ -n "${MASTER_KEY}" ] && return 0
+    ensure_dirs || return 1
+    if legacy_ssh_enabled; then
+        migrate_ssh_mode
+        return
+    fi
+    if [ -f "${LEGACY_MASTER_KEY_FILE}" ]; then
+        warn "Removing a plaintext master key left behind by an older version."
+        secure_rm "${LEGACY_MASTER_KEY_FILE}"
+    fi
+    if [ ! -f "${ENCRYPTED_KEY_FILE}" ] && [ -f "${PENDING_KEY_FILE}" ]; then
+        # Interrupted first commit: credentials were written with the pending key.
+        mv -f "${PENDING_KEY_FILE}" "${ENCRYPTED_KEY_FILE}" || return 1
+    fi
+    if [ ! -f "${ENCRYPTED_KEY_FILE}" ]; then
+        if [ -s "${CRED_FILE}" ]; then
+            err "The master key file ${ENCRYPTED_KEY_FILE} is missing but ${CRED_FILE} exists."
+            err "Refusing to create a new key that could not read it. Restore the key file, or run '${PROG} reset'."
+            return 1
+        fi
+        initialise_store
+        return
+    fi
+    unlock
+}
+
+# --- Commands ---------------------------------------------------------------
+
+require_name() {
+    if [ -z "${1:-}" ]; then
+        err "Please specify a variable name."
+        return 1
+    fi
+    if ! is_valid_name "$1"; then
+        err "Invalid variable name '$1': use letters, digits and underscores, not starting with a digit."
+        return 1
+    fi
+}
+
+list_creds() {
+    local text names
+    ensure_store || return 1
+    text=$(read_store) || return 1
+    update_names_cache "${text}"
+    names=$(cred_names "${text}")
+    echo "Registered credentials:"
+    if [ -z "${names}" ]; then
+        echo "  No credentials registered."
+        return 0
+    fi
+    printf '%s\n' "${names}" | sed 's/^/  /'
+}
+
+add_cred() {
+    local name=${1:-} value text action=Added
+    require_name "${name}" || return 1
+    if [ $# -ge 2 ]; then
+        warn "Passing a key as an argument leaves it in your shell history and the process list."
+        info "Omit the value to be prompted for it instead."
+        value=$2
+    else
+        if ! IFS= read -r -s -p "Enter value for ${name} (input will not be displayed): " value && [ -z "${value}" ]; then
+            echo >&2
+            err "No value entered."
+            return 1
+        fi
+        echo >&2
+    fi
+    if [ -z "${value}" ]; then
+        err "Empty value provided. Credential not added."
+        return 1
+    fi
+    case "${value}" in
+        *$'\n'*) err "Values must be a single line."; return 1 ;;
+    esac
+    ensure_store || return 1
+    text=$(read_store) || return 1
+    if cred_get "${text}" "${name}" >/dev/null; then
+        action=Updated
+    fi
+    text=$(cred_put "${text}" "${name}" "${value}") || return 1
+    write_store "${text}" || return 1
+    log "INFO" "${action} a credential"
+    info "${action} credential for ${name}."
+}
+
+remove_cred() {
+    local name=${1:-} text
+    require_name "${name}" || return 1
+    ensure_store || return 1
+    text=$(read_store) || return 1
+    if ! cred_get "${text}" "${name}" >/dev/null; then
+        err "No credential registered for ${name}."
+        return 1
+    fi
+    text=$(cred_put "${text}" "${name}") || return 1
+    write_store "${text}" || return 1
+    log "INFO" "Removed a credential"
+    info "Removed credential for ${name}."
+}
+
+use_cred() {
+    local name=${1:-} text value
+    require_name "${name}" || return 1
+    ensure_store || return 1
+    text=$(read_store) || return 1
+    if ! value=$(cred_get "${text}" "${name}"); then
+        err "No credential registered for ${name}."
+        return 1
+    fi
+    printf 'export %s=%q\n' "${name}" "${value}"
+}
+
+run_with_creds() {
+    local text value i rc=0
+    local names=() values=()
+    if [ $# -lt 2 ]; then
+        err "Usage: ${PROG} run <var_name>... [--] <command> [args...]"
+        return 1
+    fi
+    ensure_store || return 1
+    text=$(read_store) || return 1
+    while [ $# -gt 0 ]; do
+        if [ "$1" = "--" ]; then
+            shift
+            break
+        fi
+        if is_valid_name "$1" && value=$(cred_get "${text}" "$1"); then
+            names+=("$1")
+            values+=("${value}")
+            shift
         else
-            echo "  - ${cred}: NOT FOUND (credential not registered)"
-            missing_creds=1
+            break
         fi
     done
-    
-    # Exit if any credentials were missing
-    if [ $missing_creds -eq 1 ]; then
-        log "ERROR" "Some credentials are missing"
-        echo "Error: Some credentials are missing. Please add them first."
-        shred -u "${temp_file}" "${env_file}"
-        exit 1
+    if [ ${#names[@]} -eq 0 ]; then
+        err "No registered credential names given. Run '${PROG} list' to see them."
+        return 1
     fi
-    
-    # Extract the command and arguments
-    local cmd_args=("${@:cmd_start}")
-    
-    echo "Running command: ${cmd_args[0]} ${cmd_args[@]:1}"
-    echo "-----------------------------------"
-    log "INFO" "Running command: ${cmd_args[0]}"
-    
-    # Source the environment file then run the command
-    # shellcheck disable=SC1090
-    (source "${env_file}" && "${cmd_args[@]}")
-    local exit_status=$?
-    
-    # Clean up temporary files
-    shred -u "${temp_file}" "${env_file}"
-    
-    if [ $exit_status -ne 0 ]; then
-        log "WARNING" "Command exited with status ${exit_status}"
-    else
-        log "INFO" "Command completed successfully"
+    if [ $# -eq 0 ]; then
+        err "No command specified after the credentials."
+        return 1
     fi
-    
-    return $exit_status
+    info "Running with credentials: ${names[*]}"
+    log "INFO" "Running a command with ${#names[@]} credential(s)"
+    (
+        for (( i = 0; i < ${#names[@]}; i++ )); do
+            export "${names[i]}=${values[i]}"
+        done
+        exec "$@"
+    ) || rc=$?
+    if [ ${rc} -ne 0 ]; then
+        log "WARNING" "Command exited with status ${rc}"
+    fi
+    return ${rc}
 }
 
-# Display commands to export all credentials
 export_creds() {
-    log "INFO" "Exporting credentials"
-    local temp_file
-    temp_file=$(create_secure_temp)
-    
-    # Decrypt the credentials file
-    if decrypt_file "${CRED_FILE}" "${temp_file}"; then
-        echo "# Copy and run the following commands or use 'source <($(basename "$0") export)':"
-        if [ -s "${temp_file}" ]; then
-            echo "# WARNING: This will expose your credentials in your shell history!"
-            echo "# Consider using the 'use' command for individual credentials"
-            echo ""
-            grep -v -e "^#" -e "^$" "${temp_file}" | while IFS= read -r line; do
-                echo "export ${line}"
-            done
-        else
-            echo "# No credentials registered."
-        fi
-    else
-        log "ERROR" "Failed to decrypt credentials file"
-        echo "Error: Failed to access credentials."
-    fi
-    
-    # Securely remove the temporary file
-    shred -u "${temp_file}"
+    local text name value
+    ensure_store || return 1
+    text=$(read_store) || return 1
+    warn "This prints every credential in clear text; it ends up in your scrollback and in any pipe or log."
+    while IFS= read -r name; do
+        [ -n "${name}" ] || continue
+        value=$(cred_get "${text}" "${name}") || return 1
+        printf 'export %s=%q\n' "${name}" "${value}"
+    done < <(cred_names "${text}")
 }
 
-# Get all registered credential names
-get_credential_names() {
-    local temp_file
-    temp_file=$(create_secure_temp)
-    
-    # Decrypt the credentials file
-    if decrypt_file "${CRED_FILE}" "${temp_file}"; then
-        grep -v "^#" "${temp_file}" | cut -d= -f1
+change_passphrase() {
+    local pass key_tmp check
+    info "To change your passphrase, first authenticate with your current passphrase."
+    ensure_store || return 1
+    pass=$(new_passphrase "Enter new passphrase:") || return 1
+    new_temp "${ENCRYPTED_KEY_FILE}" || return 1
+    key_tmp=${NEW_TEMP}
+    wrap_key_to "${MASTER_KEY}" "${pass}" "${key_tmp}" || { err "Failed to encrypt the master key."; return 1; }
+    check=$(unwrap_key "${key_tmp}" "${pass}") || check=""
+    if [ "${check}" != "${MASTER_KEY}" ]; then
+        err "The new master key file does not read back; passphrase unchanged."
+        return 1
     fi
-    
-    # Securely remove the temporary file
-    shred -u "${temp_file}"
+    mv -f "${key_tmp}" "${ENCRYPTED_KEY_FILE}" || return 1
+    SESSION_PASS=${pass}
+    log "INFO" "Passphrase changed"
+    info "Passphrase changed successfully."
 }
 
-# Rotate encryption key
 rotate_key() {
-    log "INFO" "Rotating encryption key"
-    
-    # Decrypt credentials with old key
-    local temp_file
-    temp_file=$(create_secure_temp)
-    
-    if ! decrypt_file "${CRED_FILE}" "${temp_file}"; then
-        log "ERROR" "Failed to decrypt credentials with current key"
-        echo "Error: Failed to decrypt credentials with current key. Aborting key rotation."
-        shred -u "${temp_file}"
-        return 1
-    fi
-    
-    # Create backup of old key
-    local backup_suffix
-    backup_suffix=$(date +%Y%m%d%H%M%S)
-    cp "${KEY_FILE}" "${KEY_FILE}.${backup_suffix}.bak"
-    chmod 600 "${KEY_FILE}.${backup_suffix}.bak"
-    
-    # Generate new key
-    openssl rand -base64 32 > "${KEY_FILE}"
-    chmod 600 "${KEY_FILE}"
-    
-    # Re-encrypt with new key
-    if encrypt_file "${temp_file}" "${CRED_FILE}"; then
-        log "INFO" "Successfully rotated encryption key"
-        echo "Encryption key rotated successfully."
-        echo "Backup of previous key saved as ${KEY_FILE}.${backup_suffix}.bak"
-    else
-        log "ERROR" "Failed to re-encrypt with new key, restoring backup"
-        echo "Error: Failed to re-encrypt with new key. Restoring previous key."
-        
-        # Restore old key
-        cp "${KEY_FILE}.${backup_suffix}.bak" "${KEY_FILE}"
-        chmod 600 "${KEY_FILE}" 
-    fi
-    
-    # Securely remove the temporary file
-    shred -u "${temp_file}"
+    local text new_key
+    ensure_store || return 1
+    text=$(read_store) || return 1
+    new_key=$(openssl rand -base64 32) || return 1
+    commit_store "${new_key}" "${SESSION_PASS}" "${text}" || { err "Key rotation failed; the previous key is still in use."; return 1; }
+    log "INFO" "Master key rotated"
+    info "Encryption key rotated and credentials re-encrypted."
 }
 
-# Setup shell completion
-setup_completion() {
-    local SCRIPT_NAME
-    SCRIPT_NAME="$(basename "$0")"
-    
-    local ARG="${2:-}"
-    
-    if [ "$ARG" = "--help" ] || [ "$ARG" = "-h" ] || [ -z "$ARG" ]; then
-        cat << HELP_TEXT
-Completion setup for ${SCRIPT_NAME}
-
-Usage:
-  ${SCRIPT_NAME} completion bash     - Generate Bash completion code
-  ${SCRIPT_NAME} completion zsh      - Generate Zsh completion code
-  ${SCRIPT_NAME} completion --help   - Display this help message
-
-To enable completion in your shell:
-
-Bash:
-  ${SCRIPT_NAME} completion bash > ~/.bash_completion.d/${SCRIPT_NAME}
-  # Then add to ~/.bashrc:
-  # if [ -d ~/.bash_completion.d ]; then
-  #   for file in ~/.bash_completion.d/*; do
-  #     source "\$file"
-  #   done
-  # fi
-
-Zsh:
-  ${SCRIPT_NAME} completion zsh > ~/.zsh_completion.d/_${SCRIPT_NAME}
-  # Then add to ~/.zshrc:
-  # fpath=(~/.zsh_completion.d \$fpath)
-  # autoload -U compinit && compinit
-
-Or simply add to your shell config:
-  if command -v ${SCRIPT_NAME} >/dev/null 2>&1; then
-    source <(${SCRIPT_NAME} completion bash)  # Or zsh
-  fi
-HELP_TEXT
-        return 0
-    fi
-   
-    # Detect shell type
-    local SHELL_TYPE="$ARG"
-    if [ -z "$SHELL_TYPE" ]; then
-        if [ -n "$ZSH_VERSION" ]; then
-            SHELL_TYPE="zsh"
-        else
-            SHELL_TYPE="bash"
+reset_store() {
+    local answer stamp f bak
+    if [ "${1:-}" != "--yes" ]; then
+        if [ ! -t 0 ]; then
+            err "reset needs confirmation: run it in a terminal, or pass --yes."
+            return 1
+        fi
+        info "This removes the master key. Stored credentials become unreadable unless you keep the passphrase and the backups."
+        read -r -p "Type RESET to continue: " answer
+        if [ "${answer}" != "RESET" ]; then
+            err "Aborted."
+            return 1
         fi
     fi
-    
-    # Output completion code to standard output
-    echo "###-begin-${SCRIPT_NAME}-completion-###"
-    
-    if [ "$SHELL_TYPE" = "bash" ]; then
-        cat << BASH_COMPLETION
-# Bash completion for ${SCRIPT_NAME}
-if type complete &>/dev/null; then
-  _${SCRIPT_NAME}_completion() {
-    local cur prev opts
-    COMPREPLY=()
-    cur="\${COMP_WORDS[COMP_CWORD]}"
-    prev="\${COMP_WORDS[COMP_CWORD-1]}"
-    
-    # Get credentials list (improved version)
-    _get_creds() {
-      ${SCRIPT_NAME} list 2>/dev/null | grep -v "^Registered" | grep -v "^[[:space:]]*$" | sed 's/^[[:space:]]*//'
-    }
-    
-    # Main commands
-    opts="list add remove use run export completion reset debug"
-    
-    # Command name completion (first argument)
-    if [ \$COMP_CWORD -eq 1 ]; then
-        COMPREPLY=( \$(compgen -W "\${opts}" -- "\${cur}") )
-        return 0
-    fi
-    
-    # Command-specific completions
-    case "\${prev}" in
-        remove|use)
-            # Complete with registered credential names
-            local creds=\$(_get_creds)
-            COMPREPLY=( \$(compgen -W "\${creds}" -- "\${cur}") )
-            return 0
-            ;;
-        run)
-            # For 'run', we could be at any credential before the command
-            # Check if current word matches any credential
-            local creds=\$(_get_creds)
-            # Always offer credentials first
-            COMPREPLY=( \$(compgen -W "\${creds}" -- "\${cur}") )
-            # If no credential matches, also suggest commands
-            if [ \${#COMPREPLY[@]} -eq 0 ]; then
-                COMPREPLY=( \$(compgen -c -- "\${cur}") )
-            fi
-            return 0
-            ;;
-        completion)
-            # Suggest shell types
-            COMPREPLY=( \$(compgen -W "bash zsh" -- "\${cur}") )
-            return 0
-            ;;
-        add)
-            # Suggest common credential names
-            COMPREPLY=( \$(compgen -W "OPENAI_API_KEY OPENAI_ORGANIZATION HUGGING_FACE_HUB_TOKEN ANTHROPIC_API_KEY COHERE_API_KEY GOOGLE_API_KEY AZURE_OPENAI_API_KEY MISTRAL_API_KEY CLAUDE_API_KEY STABILITYAI_API_KEY" -- "\${cur}") )
-            return 0
-            ;;
-        *)
-            # Check if we're in a 'run' command context
-            if [[ "\${COMP_WORDS[1]}" == "run" ]]; then
-                # If we're past credential, suggest more credentials or commands
-                local creds=\$(_get_creds)
-                # Always offer credentials first
-                COMPREPLY=( \$(compgen -W "\${creds}" -- "\${cur}") )
-                # If no credential matches, also suggest commands
-                if [ \${#COMPREPLY[@]} -eq 0 ]; then
-                    COMPREPLY=( \$(compgen -c -- "\${cur}") )
-                fi
-                return 0
-            fi
-            ;;
-    esac
-    
-    # Default to no completions
-    return 0
-  }
+    ensure_dirs || return 1
+    stamp=$(date +%Y%m%d%H%M%S)
+    for f in "${CRED_FILE}" "${ENCRYPTED_KEY_FILE}"; do
+        [ -f "${f}" ] || continue
+        bak="${f}.${stamp}.bak"
+        if [ -e "${bak}" ]; then
+            err "${bak} already exists; try again in a second."
+            return 1
+        fi
+        mv "${f}" "${bak}" || return 1
+        info "Backed up ${f} to ${bak}"
+    done
+    secure_rm "${PENDING_KEY_FILE}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_HASH_FILE}" \
+        "${LEGACY_SSH_BACKUP}" "${LEGACY_SSH_SALT}" "${LEGACY_SSH_SIG}" "${LEGACY_SSH_CONFIG}" "${NAMES_CACHE}"
+    log "INFO" "Store reset"
+    info "Reset complete. The next command will create a new master key."
+}
 
-  complete -F _${SCRIPT_NAME}_completion ${SCRIPT_NAME}
-fi
-BASH_COMPLETION
-    elif [ "$SHELL_TYPE" = "zsh" ]; then
-        cat << ZSH_COMPLETION
-# Simplified ZSH completion for ${SCRIPT_NAME}
-if type compdef &>/dev/null; then
-  _${SCRIPT_NAME}() {
-    local curcontext="\$curcontext" state line
-    typeset -A opt_args
-    
-    local -a commands
-    commands=(
-      'list:List all registered credentials'
-      'add:Add a new credential'
-      'remove:Remove a credential'
-      'use:Set or output credential for environment variable'
-      'run:Run command with one or more credentials'
-      'export:Display commands to export all credentials'
-      'completion:Setup shell tab completion'
-      'reset:Reset encryption setup'
-      'debug:Show debug information'
-    )
-    
-    local -a api_keys
-    api_keys=(
-      'OPENAI_API_KEY'
-      'OPENAI_ORGANIZATION'
-      'HUGGING_FACE_HUB_TOKEN'
-      'ANTHROPIC_API_KEY'
-      'COHERE_API_KEY'
-      'GOOGLE_API_KEY'
-      'AZURE_OPENAI_API_KEY'
-      'MISTRAL_API_KEY'
-      'CLAUDE_API_KEY'
-      'STABILITYAI_API_KEY'
-    )
-    
-    _get_creds() {
-      local creds
-      creds=(\$(${SCRIPT_NAME} list 2>/dev/null | grep -v "^Registered" | sed 's/^[[:space:]]*//'))
-      echo \$creds
-    }
-    
-    if (( CURRENT == 2 )); then
-      _describe -t commands '${SCRIPT_NAME} commands' commands
-    elif (( CURRENT >= 3 )); then
-      case "\$words[2]" in
-        add)
-          _describe -t api_keys 'API keys' api_keys
-          ;;
-        remove|use)
-          local creds
-          creds=(\$(_get_creds))
-          _describe -t credentials 'credentials' creds
-          ;;
-        run)
-          local creds
-          creds=(\$(_get_creds))
-          if (( CURRENT == 3 )); then
-            _describe -t credentials 'credentials' creds
-          else
-            _path_commands
-          fi
-          ;;
-        completion)
-          _values 'shell' 'bash' 'zsh'
-          ;;
-        *)
-          # default
-          ;;
-      esac
-    fi
-  }
-  
-  compdef _${SCRIPT_NAME} ${SCRIPT_NAME}
-fi
-ZSH_COMPLETION
+file_info() {
+    if [ -f "$2" ]; then
+        printf '  %s: %s (%s bytes)\n' "$1" "$2" "$(wc -c < "$2" | tr -d ' ')"
     else
-        echo "Error: Unsupported shell type: $SHELL_TYPE" >&2
-        echo "Supported shells: bash, zsh" >&2
-        echo "Run '${SCRIPT_NAME} completion --help' for usage information." >&2
-        return 1
+        printf '  %s: %s (missing)\n' "$1" "$2"
     fi
 }
 
-# Initialize encryption system
-init_encryption
-
-# Debug information
 show_debug_info() {
-    echo "AI API Credentials Manager - Debug Information"
-    echo "=============================================="
-    echo "Script version: 1.0.0 (Security Enhanced)"
-    echo ""
-    
-    echo "Directory Information:"
-    echo "  CONFIG_DIR: ${CONFIG_DIR}"
-    echo "  Exists: $([ -d "${CONFIG_DIR}" ] && echo "Yes" || echo "No")"
-    echo "  Permissions: $(ls -ld "${CONFIG_DIR}" 2>/dev/null || echo "Unable to determine")"
-    echo ""
-    
-    echo "File Information:"
-    echo "  CRED_FILE: ${CRED_FILE}"
-    echo "  Exists: $([ -f "${CRED_FILE}" ] && echo "Yes" || echo "No")"
-    echo "  Size: $([ -f "${CRED_FILE}" ] && stat -f %z "${CRED_FILE}" 2>/dev/null || stat -c %s "${CRED_FILE}" 2>/dev/null || echo "Unknown")"
-    echo "  Permissions: $(ls -l "${CRED_FILE}" 2>/dev/null || echo "File does not exist")"
-    echo ""
-    
-    echo "  KEY_FILE: ${KEY_FILE}"
-    echo "  Exists: $([ -f "${KEY_FILE}" ] && echo "Yes" || echo "No")"
-    echo "  Size: $([ -f "${KEY_FILE}" ] && stat -f %z "${KEY_FILE}" 2>/dev/null || stat -c %s "${KEY_FILE}" 2>/dev/null || echo "Unknown")"
-    echo "  Permissions: $(ls -l "${KEY_FILE}" 2>/dev/null || echo "File does not exist")"
-    echo ""
-    
-    echo "  LOG_FILE: ${LOG_FILE}"
-    echo "  Exists: $([ -f "${LOG_FILE}" ] && echo "Yes" || echo "No")"
-    echo "  Size: $([ -f "${LOG_FILE}" ] && stat -f %z "${LOG_FILE}" 2>/dev/null || stat -c %s "${LOG_FILE}" 2>/dev/null || echo "Unknown")"
-    echo "  Permissions: $(ls -l "${LOG_FILE}" 2>/dev/null || echo "File does not exist")"
-    echo ""
-    
+    local format="none"
+    if [ -f "${ENCRYPTED_KEY_FILE}" ]; then
+        if key_file_is_legacy "${ENCRYPTED_KEY_FILE}"; then format="v1 (upgraded on next unlock)"; else format="v2"; fi
+    fi
+    if legacy_ssh_enabled; then format="v1 SSH-Agent mode (migrated on next unlock)"; fi
+    echo "api-creds debug information"
+    echo "Script version: 2.0.0"
+    echo "Store format: ${format}"
+    echo "Files:"
+    file_info "credentials" "${CRED_FILE}"
+    file_info "master key" "${ENCRYPTED_KEY_FILE}"
+    file_info "log" "${LOG_FILE}"
+    echo "System:"
+    echo "  openssl: $(command -v openssl || echo 'not found') ($(openssl version 2>/dev/null || echo unknown))"
+    echo "  bash: ${BASH_VERSION}"
+    echo "  shred: $(command -v shred || command -v gshred || echo 'not found (falls back to rm)')"
     echo "Last 10 log entries:"
     if [ -f "${LOG_FILE}" ]; then
-        tail -n 10 "${LOG_FILE}" 2>/dev/null || echo "Unable to read log file"
-    else
-        echo "  Log file does not exist"
+        tail -n 10 "${LOG_FILE}"
     fi
-    echo ""
-    
-    echo "System Information:"
-    echo "  OpenSSL version: $(openssl version 2>/dev/null || echo "OpenSSL not found")"
-    echo "  Bash version: ${BASH_VERSION}"
-    echo "  User: $(whoami)"
-    echo "  Operating System: $(uname -s)"
-    echo "  Shell: ${SHELL}"
-    echo ""
-    
-    echo "Registered Credentials (names only):"
-    list_creds
 }
 
-# Reset encryption setup
-reset_encryption() {
-    log "INFO" "Resetting encryption setup"
-    
-    # Backup existing files
-    local backup_time
-    backup_time=$(date +%Y%m%d%H%M%S)
-    
-    if [ -f "${CRED_FILE}" ]; then
-        cp "${CRED_FILE}" "${CRED_FILE}.${backup_time}.bak"
-    fi
-    
-    if [ -f "${KEY_FILE}" ]; then
-        cp "${KEY_FILE}" "${KEY_FILE}.${backup_time}.bak"
-    fi
-    
-    # Remove existing files
-    rm -f "${CRED_FILE}" "${KEY_FILE}"
-    
-    # Create new encryption setup
-    log "INFO" "Creating new encryption setup"
-    
-    # Generate new key
-    openssl rand -base64 32 > "${KEY_FILE}"
-    chmod 600 "${KEY_FILE}"
-    
-    # Create empty credentials file
-    touch "${CRED_FILE}"
-    chmod 600 "${CRED_FILE}"
-    
-    echo "Encryption setup has been reset."
-    echo "Any existing credentials have been backed up with the suffix .${backup_time}.bak"
-    echo "You'll need to re-add your credentials."
+usage() {
+    cat << EOF
+api-creds - encrypted store for AI API credentials
+
+Usage:
+  ${PROG} list                          List registered credential names
+  ${PROG} add <var_name> [value]        Add or update a credential (prompts if value omitted)
+  ${PROG} remove <var_name>             Remove a credential
+  ${PROG} use <var_name>                Print an export command: eval "\$(${PROG} use NAME)"
+  ${PROG} run <var_name>... [--] <cmd>  Run a command with credentials in its environment
+  ${PROG} export                        Print export commands for every credential
+  ${PROG} change-passphrase             Change the passphrase
+  ${PROG} rotate-key                    Replace the master key and re-encrypt
+  ${PROG} completion [bash|zsh]         Print shell completion code
+  ${PROG} debug                         Show paths and diagnostics (no secrets)
+  ${PROG} reset [--yes]                 Start over with a new master key
+  ${PROG} help                          Show this help
+
+Examples:
+  ${PROG} add OPENAI_API_KEY
+  eval "\$(${PROG} use OPENAI_API_KEY)"
+  ${PROG} run OPENAI_API_KEY ANTHROPIC_API_KEY -- python my_script.py
+EOF
 }
 
-# Main processing - only execute if arguments are provided
-if [ -n "${1:-}" ]; then
-    case "${1}" in
-        list)
-            list_creds
+setup_completion() {
+    local shell_type=${1:-}
+    local name=${PROG}
+    local func=${PROG//[^A-Za-z0-9_]/_}
+
+    case "${shell_type}" in
+        ""|--help|-h)
+            cat << HELP_TEXT
+Completion setup for ${name}
+
+Usage:
+  ${name} completion bash     Print Bash completion code
+  ${name} completion zsh      Print Zsh completion code
+
+Add to your shell config:
+  if command -v ${name} >/dev/null 2>&1; then
+    source <(${name} completion bash)  # or zsh
+  fi
+
+Credential names are completed from a names-only cache that list/add/remove
+keep up to date; completion never asks for your passphrase.
+HELP_TEXT
+            return 0
             ;;
-        add)
-            add_cred "${2:-}" "${3:-}"
+        bash)
+            cat << BASH_COMPLETION
+# Bash completion for ${name}
+_${func}_creds() {
+  local f="\${XDG_STATE_HOME:-\$HOME/.local/state}/api-creds/names"
+  [ -r "\$f" ] && cat "\$f"
+}
+_${func}_completion() {
+  local cur prev
+  COMPREPLY=()
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  if [ "\$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=( \$(compgen -W "list add remove use run export change-passphrase rotate-key completion debug reset help" -- "\$cur") )
+    return 0
+  fi
+  case "\${COMP_WORDS[1]}" in
+    remove|use)
+      [ "\$COMP_CWORD" -eq 2 ] && COMPREPLY=( \$(compgen -W "\$(_${func}_creds)" -- "\$cur") )
+      ;;
+    run)
+      COMPREPLY=( \$(compgen -W "\$(_${func}_creds)" -- "\$cur") )
+      [ \${#COMPREPLY[@]} -eq 0 ] && COMPREPLY=( \$(compgen -c -- "\$cur") )
+      ;;
+    add)
+      [ "\$COMP_CWORD" -eq 2 ] && COMPREPLY=( \$(compgen -W "OPENAI_API_KEY OPENAI_ORGANIZATION HUGGING_FACE_HUB_TOKEN ANTHROPIC_API_KEY COHERE_API_KEY GOOGLE_API_KEY AZURE_OPENAI_API_KEY MISTRAL_API_KEY STABILITYAI_API_KEY \$(_${func}_creds)" -- "\$cur") )
+      ;;
+    completion)
+      COMPREPLY=( \$(compgen -W "bash zsh" -- "\$cur") )
+      ;;
+  esac
+  return 0
+}
+complete -F _${func}_completion ${name}
+BASH_COMPLETION
             ;;
-        remove)
-            remove_cred "${2:-}"
-            ;;
-        use)
-            use_cred "${2:-}"
-            ;;
-        run)
-            # Always use the multiple credentials function which handles both single and multiple credentials
-            run_with_multiple_creds "${@:2}"
-            ;;
-        export)
-            export_creds
-            ;;
-        completion)
-            setup_completion "$@"
-            ;;
-        rotate-key)
-            rotate_key
-            ;;
-        debug)
-            show_debug_info
-            ;;
-        reset)
-            reset_encryption
+        zsh)
+            cat << ZSH_COMPLETION
+# Zsh completion for ${name}
+_${func}() {
+  local -a commands creds
+  commands=(
+    'list:List registered credential names'
+    'add:Add or update a credential'
+    'remove:Remove a credential'
+    'use:Print an export command for a credential'
+    'run:Run a command with credentials'
+    'export:Print export commands for every credential'
+    'change-passphrase:Change the passphrase'
+    'rotate-key:Replace the master key'
+    'completion:Print shell completion code'
+    'debug:Show diagnostics'
+    'reset:Start over with a new master key'
+    'help:Show help'
+  )
+  local f="\${XDG_STATE_HOME:-\$HOME/.local/state}/api-creds/names"
+  [[ -r \$f ]] && creds=(\${(f)"\$(<\$f)"})
+  if (( CURRENT == 2 )); then
+    _describe -t commands '${name} commands' commands
+    return
+  fi
+  case "\$words[2]" in
+    add) _values 'credential' OPENAI_API_KEY OPENAI_ORGANIZATION HUGGING_FACE_HUB_TOKEN ANTHROPIC_API_KEY COHERE_API_KEY GOOGLE_API_KEY AZURE_OPENAI_API_KEY MISTRAL_API_KEY STABILITYAI_API_KEY \$creds ;;
+    remove|use) (( CURRENT == 3 )) && (( \${#creds} )) && _values 'credential' \$creds ;;
+    run) if (( \${#creds} )); then _alternative "creds:credential:(\$creds)" 'cmds:command:_path_commands'; else _path_commands; fi ;;
+    completion) _values 'shell' bash zsh ;;
+  esac
+}
+compdef _${func} ${name}
+ZSH_COMPLETION
             ;;
         *)
-            usage
+            err "Unsupported shell type: ${shell_type} (supported: bash, zsh)"
+            return 1
             ;;
     esac
-else
-    # No arguments provided
-    if [ "${BASH_SOURCE[0]}" != "$0" ]; then
-        # Being sourced without arguments - only define functions, don't display usage
-        echo "AI API Credentials Manager loaded. Use with a command like: use OPENAI_API_KEY"
-    else
-        # Normal execution without arguments - display usage
-        usage
+}
+
+main() {
+    local cmd=${1:-}
+    if [ $# -gt 0 ]; then
+        shift
     fi
-fi
+    case "${cmd}" in
+        list) list_creds ;;
+        add) add_cred "$@" ;;
+        remove) remove_cred "$@" ;;
+        use) use_cred "$@" ;;
+        run) run_with_creds "$@" ;;
+        export) export_creds ;;
+        change-passphrase) change_passphrase ;;
+        rotate-key) rotate_key ;;
+        completion) setup_completion "$@" ;;
+        debug) show_debug_info ;;
+        reset) reset_store "$@" ;;
+        help|-h|--help) usage ;;
+        enable-ssh|disable-ssh)
+            err "SSH-Agent mode has been removed: it kept the master key unencrypted on disk."
+            err "An existing SSH-Agent store is migrated to passphrase protection on the next command."
+            return 1
+            ;;
+        "")
+            usage >&2
+            return 1
+            ;;
+        *)
+            err "Unknown command: ${cmd}"
+            usage >&2
+            return 1
+            ;;
+    esac
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+main "$@"
