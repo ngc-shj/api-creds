@@ -396,7 +396,7 @@ convert_legacy_text() {
                 warn "Dropping legacy entry $(printf '%q' "${name}"): not a valid variable name."
             else
                 if is_reserved_name "${name}"; then
-                    err "Legacy entry ${name} uses a reserved name (it controls the shell or program loading) and cannot be converted."
+                    err "Legacy entry $(printf '%q' "${name}") uses a reserved name (it controls the shell or program loading) and cannot be converted."
                 else
                     err "Legacy entry $(printf '%q' "${name}") is not a valid variable name and cannot be converted."
                 fi

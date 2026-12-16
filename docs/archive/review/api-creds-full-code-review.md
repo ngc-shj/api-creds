@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 4
+Review round: 6
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -56,11 +56,22 @@ Preserved verbatim in each expert's raw output; summary of triggered rules:
 |----|-----|---------|--------|
 | F1 | Major | An entry stored before its name became reserved can be listed but not removed | `require_name NAME allow-reserved` is used by `remove`; `export` skips such entries with a remove hint. Test: `preexisting_reserved_entry_removable`. |
 | F2 | Minor | Migration reported reserved names as "not a valid variable name" | The message now says the name is reserved. |
-| F3 / S15 | Minor | zsh prompt variables and Java/glibc/OpenSSL loader hooks were not reserved | Added PROMPT, RPROMPT, RPS*, SPROMPT, GCONV_PATH, OPENSSL_CONF, JAVA_TOOL_OPTIONS, _JAVA_OPTIONS and JDK_JAVA_OPTIONS. Test: `zsh_prompt_names_refused`. Plain configuration names (PAGER, GIT_*, LANG, ...) stay allowed, because no code-redirection vector was reproduced. |
+| F3 / S15 | Minor | zsh prompt variables and Java/glibc/OpenSSL loader hooks were not reserved | Added PROMPT, RPROMPT, RPS*, SPROMPT, GCONV_PATH, OPENSSL_CONF, JAVA_TOOL_OPTIONS, _JAVA_OPTIONS and JDK_JAVA_OPTIONS. Test: `added_reserved_names_refused` (renamed in round 5). Plain configuration names (PAGER, GIT_*, LANG, ...) stay allowed, because no code-redirection vector was reproduced. |
 | T-R4-1 | Minor | The core-limit restore was untested | Test: `run_restores_core_limit`. |
 | T-R4-2 | Minor | The `export` reserved-name skip was untested | Covered by `preexisting_reserved_entry_removable`. The `run` export-failure branch can only be reached with a reserved name, which run never exports, so it is accepted as untested. |
 
 Mutation proof: removing `allow-reserved`, the core-limit restore, or the zsh names turns the respective test red. 58/58 pass.
+
+### Round 5 findings (commit e705140)
+The functionality expert reported no findings.
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| S5-1 | Minor | The reserved-name migration error printed the legacy entry name raw. `LD_*`, `BASH_*` and `DYLD_*` also match names with control characters, so a tampered legacy file could write escape sequences to the terminal. | The name is printed through `printf %q`. Test: `v0_reserved_name_error_is_quoted`. |
+| T-R5-1 | Minor | `run_restores_core_limit` reported any `run` failure as a skip | Only the `ulimit` precondition returns 77. A broken `run` now fails. |
+| T-R5-2 | Minor | The deny side checked only for a non-zero exit, and most of the newly reserved names were untested | The test asserts on the "is reserved" message for all ten new names. It also checks that a prefix-sharing name (`PROMPTS`) is allowed and that `use ENV` gives the reserved message. |
+
+Mutation proof: printing the name raw, dropping `SPROMPT` or `JDK_JAVA_OPTIONS`, and making `run` exit 1 all turn the named tests red. None of these mutants produces a skip. 59/59 pass. shellcheck is clean.
 
 ## Environment Verification Report
 N/A — no environment constraints declared in Phase 1. ssh-agent paths were not executed by any expert.

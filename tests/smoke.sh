@@ -654,23 +654,42 @@ t_preexisting_reserved_entry_removable() {
     local out
     out=$(printf '%s\n' "${PW}" | ac export 2>/dev/null) || return 1
     [ "${out}" = "export FOO=secret" ] || return 1
-    ! printf '%s\n' "${PW}" | ac use ENV >/dev/null 2>&1 || return 1
+    local err
+    err=$(printf '%s\n' "${PW}" | ac use ENV 2>&1 >/dev/null) && return 1
+    printf '%s' "${err}" | grep -q 'ENV is reserved' || return 1
     printf '%s\n' "${PW}" | ac remove ENV >/dev/null 2>&1 || return 1
     [ "$(printf '%s\n' "${PW}" | ac list 2>/dev/null)" = $'Registered credentials:\n  FOO' ]
 }
 
-t_zsh_prompt_names_refused() {
+t_added_reserved_names_refused() {
     new_env
     seed secret
-    ! printf '%s\n' "${PW}" | ac add RPROMPT x >/dev/null 2>&1 || return 1
-    ! printf '%s\n' "${PW}" | ac add PROMPT x >/dev/null 2>&1
+    local n err
+    for n in PROMPT PROMPT2 RPROMPT RPS1 SPROMPT GCONV_PATH OPENSSL_CONF \
+             JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; do
+        err=$(printf '%s\n' "${PW}" | ac add "${n}" x 2>&1 >/dev/null) && return 1
+        printf '%s' "${err}" | grep -q "${n} is reserved" || return 1
+    done
+    # A name that merely shares a prefix stays usable
+    printf '%s\n' "${PW}" | ac add PROMPTS x >/dev/null 2>&1
+}
+
+t_v0_reserved_name_error_is_quoted() {
+    new_env
+    make_v0_store $'FOO="ok"\nLD_\e]0;pwn\a="x"'
+    local err
+    err=$(printf '%s\n%s\n' "${PW}" "${PW}" | ac list 2>&1 >/dev/null) && return 1
+    printf '%s' "${err}" | grep -q 'reserved name' || return 1
+    case ${err} in *$'\e'*) return 1 ;; esac
 }
 
 t_run_restores_core_limit() {
     new_env
     seed secret
     local out
-    out=$(ulimit -Sc 1234 2>/dev/null && printf '%s\n' "${PW}" | ac run FOO -- bash -c 'ulimit -Sc' 2>/dev/null) || return 77
+    # Skip only when the hard limit forbids the precondition
+    (ulimit -Sc 1234) 2>/dev/null || return 77
+    out=$(ulimit -Sc 1234 && printf '%s\n' "${PW}" | ac run FOO -- bash -c 'ulimit -Sc' 2>/dev/null) || return 1
     [ "${out}" = "1234" ]
 }
 
