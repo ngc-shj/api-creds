@@ -13,6 +13,7 @@ PW="correct horse"
 TAB_CHAR=$'\t'
 PASS=0
 FAIL=0
+SKIP=0
 
 new_env() {
     T=$(mktemp -d "${ROOT}/case.XXXXXX")
@@ -34,9 +35,14 @@ seed() {
 check() {
     local name=$1
     shift
-    if "$@"; then
+    local rc=0
+    "$@" || rc=$?
+    if [ ${rc} -eq 0 ]; then
         PASS=$((PASS + 1))
         echo "ok   - ${name}"
+    elif [ ${rc} -eq 77 ]; then
+        SKIP=$((SKIP + 1))
+        echo "skip - ${name}"
     else
         FAIL=$((FAIL + 1))
         echo "FAIL - ${name}"
@@ -176,8 +182,11 @@ t_no_plaintext_left_behind() {
 
 t_completion_has_no_side_effects() {
     new_env
-    ac completion bash < /dev/null | grep -q 'complete -F' || return 1
-    ac completion zsh < /dev/null | grep -q 'compdef' || return 1
+    local out
+    out=$(ac completion bash < /dev/null) || return 1
+    printf '%s' "${out}" | grep -q 'complete -F' || return 1
+    out=$(ac completion zsh < /dev/null) || return 1
+    printf '%s' "${out}" | grep -q 'compdef' || return 1
     [ ! -e "${XDG_CONFIG_HOME}" ] && [ ! -e "${XDG_DATA_HOME}" ]
 }
 
@@ -403,7 +412,9 @@ t_completion_ignores_unsafe_cache_lines() {
     mkdir -p "${XDG_STATE_HOME}/api-creds"
     printf 'GOOD_NAME\n$(touch %s/pwned)\n' "${T}" > "${XDG_STATE_HOME}/api-creds/names"
     local out
-    out=$(bash -c 'eval "$(bash "$1" completion bash)"; _api_creds_creds' _ "${SCRIPT}")
+    local func
+    func="_$(basename "${SCRIPT}" | tr -c 'A-Za-z0-9_\n' '_')_creds"
+    out=$(bash -c 'eval "$(bash "$1" completion bash)"; "$2"' _ "${SCRIPT}" "${func}")
     [ "${out}" = "GOOD_NAME" ] && [ ! -e "${T}/pwned" ]
 }
 
@@ -472,9 +483,14 @@ t_rotate_failure_keeps_store() {
 t_pending_path_not_a_file_refused() {
     new_env
     seed secret
-    mkdir "${DATA}/.master.key.enc.new"
+    local before_key before_cred
+    before_key=$(od -An -tx1 "${DATA}/.master.key.enc")
+    before_cred=$(od -An -tx1 "${CONF}/credentials.enc")
+    mkfifo "${DATA}/.master.key.enc.new"
     ! printf '%s\n' "${PW}" | ac rotate-key >/dev/null 2>&1 || return 1
-    rmdir "${DATA}/.master.key.enc.new"
+    [ "$(od -An -tx1 "${DATA}/.master.key.enc")" = "${before_key}" ] || return 1
+    [ "$(od -An -tx1 "${CONF}/credentials.enc")" = "${before_cred}" ] || return 1
+    rm -f "${DATA}/.master.key.enc.new"
     [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
 }
 
@@ -513,14 +529,125 @@ t_run_multiple_names_and_unknown() {
 }
 
 t_sourced_use_in_zsh() {
-    command -v zsh >/dev/null 2>&1 || return 0
+    command -v zsh >/dev/null 2>&1 || return 77
     new_env
     seed 'z"1'
     [ "$(printf '%s\n' "${PW}" | zsh -f -c 'source "$1" use FOO 2>/dev/null; printf %s "$FOO"' _ "${SCRIPT}")" = 'z"1' ]
 }
 
+t_interrupted_v0_migration_recovers() {
+    new_env
+    make_v0_store $'FOO="v0"'
+    printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    cp "${DATA}/.master.key.enc" "${T}/newkey"
+    # State after a crash between writing the pending key and rewriting the
+    # credentials: old store intact, a pending key from the aborted attempt.
+    rm -f "${DATA}/.master.key.enc"
+    make_v0_store $'FOO="v0"'
+    cp "${T}/newkey" "${DATA}/.master.key.enc.new"
+    printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    [ ! -e "${DATA}/.master.key" ] || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=v0" ]
+}
+
+t_legacy_leftovers_kept_when_store_fails_mac() {
+    new_env
+    make_v0_store $'FOO="v0"'
+    cp "${DATA}/.master.key" "${T}/oldkey"
+    printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    cp "${T}/oldkey" "${DATA}/.master.key"
+    cp "${CONF}/credentials.enc" "${T}/good.enc"
+    printf 'x' >> "${CONF}/credentials.enc"
+    ! printf '%s\n' "${PW}" | ac list >/dev/null 2>&1 || return 1
+    [ -e "${DATA}/.master.key" ] || return 1
+    # Allow side: with the store intact, the leftover is removed after unlock
+    cp "${T}/good.enc" "${CONF}/credentials.enc"
+    printf '%s\n' "${PW}" | ac list >/dev/null 2>&1 || return 1
+    [ ! -e "${DATA}/.master.key" ]
+}
+
+t_planted_plain_key_on_v2_store_ignored() {
+    new_env
+    seed secret
+    local before
+    before=$(od -An -tx1 "${CONF}/credentials.enc")
+    openssl rand -base64 32 > "${DATA}/.master.key"
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ] || return 1
+    [ "$(od -An -tx1 "${CONF}/credentials.enc")" = "${before}" ] && [ ! -e "${DATA}/.master.key" ]
+}
+
+t_run_releases_lock() {
+    new_env
+    seed secret
+    printf '%s\n' "${PW}" | ac run FOO -- sleep 6 >/dev/null 2>&1 &
+    local pid=$! start out
+    sleep 2
+    start=$(date +%s)
+    out=$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)
+    local elapsed=$(( $(date +%s) - start ))
+    wait "${pid}"
+    [ "${out}" = "export FOO=secret" ] && [ ${elapsed} -lt 4 ]
+}
+
+t_failed_final_rename_reported_and_recovered() {
+    new_env
+    seed secret
+    mkdir -p "${T}/shim"
+    printf '#!/bin/sh\ncase "$2:$3" in *.master.key.enc.new:*.master.key.enc) exit 1 ;; esac\nexec /bin/mv "$@"\n' > "${T}/shim/mv"
+    chmod +x "${T}/shim/mv"
+    local out
+    out=$(printf '%s\n' "${PW}" | PATH="${T}/shim:${PATH}" ac rotate-key 2>&1) && return 1
+    printf '%s' "${out}" | grep -q 'next command completes the update' || return 1
+    ! printf '%s' "${out}" | grep -q 'previous key is still in use' || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ] || return 1
+    [ ! -e "${DATA}/.master.key.enc.new" ]
+}
+
+t_reset_v0_store_keeps_plain_key_backup() {
+    new_env
+    make_v0_store $'FOO="v0"'
+    local out
+    out=$(ac reset --yes 2>&1) || return 1
+    [ ! -e "${DATA}/.master.key" ] || return 1
+    ls "${DATA}"/.master.key.[0-9]*.bak >/dev/null 2>&1 || return 1
+    printf '%s' "${out}" | grep -q 'UNENCRYPTED' || return 1
+    printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1
+}
+
+t_reset_v2_store_no_false_plaintext_warning() {
+    new_env
+    seed secret
+    local out
+    out=$(ac reset --yes 2>&1) || return 1
+    [ -n "$(ls "${DATA}"/.master.key.enc.*.bak 2>/dev/null)" ] || return 1
+    ! printf '%s' "${out}" | grep -q 'UNENCRYPTED'
+}
+
+t_reserved_names_refused() {
+    new_env
+    seed secret
+    ! printf '%s\n' "${PW}" | ac add PATH /tmp >/dev/null 2>&1 || return 1
+    ! printf '%s\n' "${PW}" | ac add LD_PRELOAD x >/dev/null 2>&1 || return 1
+    ! printf '%s\n' "${PW}" | ac add UID 1 >/dev/null 2>&1 || return 1
+    printf '%s\n' "${PW}" | ac add MY_PATH_KEY x >/dev/null 2>&1
+}
+
+t_v0_reserved_name_refuses_migration() {
+    new_env
+    make_v0_store $'FOO="ok"\nPROMPT_COMMAND="touch pwned"'
+    ! printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    [ -e "${DATA}/.master.key" ]
+}
+
+t_completion_help_runs_nothing() {
+    new_env
+    local out
+    out=$(ac completion 2>/dev/null) || return 1
+    printf '%s' "${out}" | grep -qF 'eval "$(api-creds completion bash)"'
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^t_'); do
     check "${t#t_}" "${t}"
 done
-echo "passed: ${PASS}, failed: ${FAIL}"
+echo "passed: ${PASS}, failed: ${FAIL}, skipped: ${SKIP}"
 [ ${FAIL} -eq 0 ]

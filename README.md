@@ -43,7 +43,7 @@ api-creds add OPENAI_API_KEY
 api-creds add OPENAI_API_KEY sk-abcdef123456
 ```
 
-Names must be valid environment variable names (letters, digits, `_`). Values must be a single line; any characters are stored and returned verbatim.
+Names must be valid environment variable names (letters, digits, `_`). Names that control the shell or program loading (`PATH`, `IFS`, `PROMPT_COMMAND`, `LD_*`, `DYLD_*`, `BASH_*`, ...) are refused. Values must be a single line; any characters are stored and returned verbatim.
 
 ### Using API Keys
 
@@ -119,6 +119,8 @@ Completion reads a names-only cache (`$XDG_STATE_HOME/api-creds/names`), so it n
 - Passphrases and keys are passed to OpenSSL through a pipe, never on the command line (except a value you pass to `add` yourself). Decrypted data stays in memory; no plaintext temporary files are written.
 - Files are created with mode 600 and directories with mode 700. Existing files are reset to 600; a store file that is a symlink or owned by someone else is refused.
 - Commands that touch the store take an exclusive lock, so concurrent invocations cannot lose updates. `run` releases it before starting your command.
+- Core dumps are disabled while the store is open; `run` restores your limit for the command it starts.
+- Interrupted updates (crash, kill) are completed or rolled back on the next run. Durability against power loss is best-effort: `sync` is used before each rename, which on macOS is not a full device flush.
 - Threat model: this protects credentials at rest (backups, disk images, other users). It does not protect against malware running as your user while you unlock the store, and secrets exported into your shell are visible to every process you start from it.
 - Deleting old files uses `shred` when available. On SSDs and copy-on-write filesystems (APFS, btrfs) this is best-effort.
 

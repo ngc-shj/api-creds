@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 2
+Review round: 3
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -91,3 +91,27 @@ Sources: three experts, plus an external review the user pasted (X1–X5).
 Mutation proof (RT7): each of these mutants turned its named test red: lock, missing-credentials guard, permission repair, symlink refusal, record validation, HMAC self-test, new key at migration, S1 ordering, program-name check, cache filter, passphrase minimum, invalid legacy entry. The round-1 set was also re-verified by the Testing expert.
 
 Environment: 45/45 pass with OpenSSL 4.0.3 and with LibreSSL 3.3.6 and no `shred` (bash 3.2.57, macOS). GNU/Linux and the `flock(1)` path were not executed.
+
+### Round 3 findings (commit 9ef9dbb)
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| F1 / S11 / T-R3-7 | Major (3-expert convergence) | A pending key was promoted over a v1 credentials file after an interrupted 1.0 or SSH migration, wedging the store | The pending key is promoted only when `credentials.enc` is v2 (`ACv2:`); otherwise it is discarded and the migration re-runs. Test: `interrupted_v0_migration_recovers`. |
+| T-R3-1 | Major | The leftover-removal MAC gate and a plaintext `.master.key` on a v2 store were untested (mutants survived) | Added `legacy_leftovers_kept_when_store_fails_mac` (deny and allow) and `planted_plain_key_on_v2_store_ignored`. |
+| T-R3-2 | Major | No test showed that `run` releases the lock | Added `run_releases_lock`. |
+| S10 / F2 | Minor | Names such as `PROMPT_COMMAND`, `PATH`, `LD_*` or readonly `UID` were accepted and exported | `is_reserved_name` is now part of `is_valid_name` (add, use, run, export and migration). The `run` export is checked. |
+| F3 | Minor | `exec` parsed an option-like command | `exec -- "$@"`. |
+| F6 | Minor | A misleading reset hint appeared after an in-doubt migration commit | Guarded by `COMMIT_IN_DOUBT`. |
+| S12 | Minor | False UNENCRYPTED warning from the glob `.master.key.*.bak` | Narrowed to `.master.key.[0-9]*.bak`. Test added. |
+| S13 | Minor | The completion help heredoc ran `$(...)` | Escaped. Test added. |
+| S14 | Minor | `ulimit -c 0` was inherited by `run` | Only the soft limit is lowered, and it is restored before `exec`. |
+| A1 (func) | Minor | The flush comment overstated `sync` | Reworded; the README now says power-loss durability is best-effort. |
+| T-R3-3 / T-R3-4 / T-R3-5 / T-R3-6 / T-R3-8 | Minor | Guard pinned only by an incidental failure; no final-rename failure test; silent zsh skip; hard-coded function name; reset of v0 untested | Tests changed: FIFO pending with byte-identical asserts, `failed_final_rename_reported_and_recovered`, SKIP reporting, function name derived from the script name, `reset_v0_store_keeps_plain_key_backup`. |
+| F4 | Minor | `exec 9>>` replaces an fd 9 passed in by the caller | Accepted. bash 3.2 has no `{fd}` allocation, so any fixed fd can collide. Impact: only `run` loses a caller-supplied fd 9. |
+| F5 | Minor | The lock is held while the passphrase prompt waits; stale encrypted temp files are not swept | Accepted. Locking after the prompt would need the key file to be re-read and re-checked after locking (a rotate can land in between). Other commands fail loudly after 60 s rather than corrupting data. The temp files hold ciphertext only. |
+| T-R3-9 / T-R3-10 | Minor | No per-case timeout; the Linux `flock(1)` and GNU `shred` paths were never executed | Accepted, with environment limits recorded. macOS has no `timeout(1)` by default and no Linux host is available here. |
+
+## Environment Verification Report
+- verified-local: `bash tests/smoke.sh` passes on macOS with bash 3.2.57 and OpenSSL 4.0.3, and with `PATH=/usr/bin:/bin` (LibreSSL 3.3.6, no `shred`).
+- verified-local: a store created by the released 1.0 script (`git show master:api-creds`) migrated, and its values were preserved.
+- blocked-deferred: the GNU/Linux `flock(1)` path and GNU `shred` were not run. No Linux host is available in this session, and there was no Phase 1 constraint entry because this review was started without a plan. Worst case: on Linux, a `flock -w` failure would make every store command fail loudly. It would not corrupt data, since the lock failure paths return errors. Cost to close: one Linux CI job running `tests/smoke.sh`.

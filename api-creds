@@ -55,7 +55,10 @@ unset __api_creds_self
 
 set -euo pipefail
 umask 077
-ulimit -c 0 2>/dev/null || true  # keep decrypted secrets out of core dumps
+# Keep decrypted secrets out of core dumps. Only the soft limit is lowered, so
+# run can restore it for the user's command.
+CORE_LIMIT=$(ulimit -Sc 2>/dev/null || echo 0)
+ulimit -Sc 0 2>/dev/null || true
 
 PROG=$(basename "$0")
 
@@ -206,9 +209,10 @@ acquire_lock() {
 
 release_lock() { exec 9>&-; }
 
-# Orders the data blocks of a new file before the rename that publishes it.
-# sync takes no file argument on macOS, so this flushes everything; a failure
-# only weakens power-loss ordering, it cannot corrupt anything by itself.
+# Best-effort: asks the OS to write out a new file before the rename that
+# publishes it. sync takes no file argument on macOS and is not a full device
+# flush there (F_FULLFSYNC), so this narrows, but does not close, the
+# power-loss window. A failure cannot corrupt anything by itself.
 flush() { sync 2>/dev/null || true; }
 
 # --- Crypto primitives ------------------------------------------------------
@@ -267,7 +271,19 @@ ct_equal() {
     [ "${a}" = "${b}" ]
 }
 
-is_valid_name() { [[ $1 =~ ${NAME_RE} ]]; }
+# Names that change how shells, loaders or interpreters behave are refused, so
+# a stored "credential" can never redirect code (eval of use/export, run).
+is_reserved_name() {
+    case "$1" in
+        PATH|IFS|CDPATH|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|GLOBIGNORE|PROMPT_COMMAND|PS[0-9]|\
+        HOME|SHELL|USER|LOGNAME|TERM|TMPDIR|UID|EUID|PPID|FUNCNEST|ZDOTDIR|\
+        BASH|BASH_*|LD_*|DYLD_*|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|PERL5OPT|PERL5LIB|RUBYOPT|RUBYLIB)
+            return 0 ;;
+    esac
+    return 1
+}
+
+is_valid_name() { [[ $1 =~ ${NAME_RE} ]] && ! is_reserved_name "$1"; }
 is_master_key() { [[ $1 =~ ${MASTER_KEY_RE} ]]; }
 
 # --- Passphrases ------------------------------------------------------------
@@ -610,7 +626,7 @@ migrate_legacy_store() {
 
 report_old_backups() {
     local plain encrypted
-    plain=$(ls "${LEGACY_MASTER_KEY_FILE}".*.bak 2>/dev/null || true)
+    plain=$(ls "${LEGACY_MASTER_KEY_FILE}".[0-9]*.bak "${LEGACY_SSH_BACKUP}".[0-9]*.bak 2>/dev/null || true)
     encrypted=$(ls "${ENCRYPTED_KEY_FILE}".*.bak "${LEGACY_SSH_SIG}".*.bak "${LEGACY_SSH_SALT}".*.bak 2>/dev/null || true)
     if [ -n "${plain}" ]; then
         warn "These backups from older versions hold UNENCRYPTED master keys that open old copies of your data:"
@@ -648,7 +664,9 @@ migrate_plaintext_key() {
     info "The store will be re-encrypted under a new master key protected by a passphrase."
     pass=$(new_passphrase "Create a passphrase for encrypting your API credentials:") || return 1
     if ! migrate_to_v2 "${key}" "${pass}"; then
-        err "If the old key does not match ${CRED_FILE}, run '${PROG} reset' to start over."
+        if [ "${COMMIT_IN_DOUBT}" = 0 ]; then
+            err "If the old key does not match ${CRED_FILE}, run '${PROG} reset' to start over."
+        fi
         return 1
     fi
 }
@@ -700,12 +718,14 @@ ensure_store() {
     ensure_dirs || return 1
     acquire_lock || return 1
     if [ ! -f "${ENCRYPTED_KEY_FILE}" ] && [ -f "${PENDING_KEY_FILE}" ]; then
-        if [ -s "${CRED_FILE}" ]; then
-            # Interrupted first commit after the credentials were written with
-            # the pending key; unlock verifies both.
+        if [ -s "${CRED_FILE}" ] && [ "$(head -c ${#CRED_MAGIC} "${CRED_FILE}")" = "${CRED_MAGIC}" ]; then
+            # The first commit (setup or plaintext-key migration) was interrupted
+            # after the credentials were rewritten with the pending key; the MAC
+            # check on the next read proves they belong together.
             mv -f "${PENDING_KEY_FILE}" "${ENCRYPTED_KEY_FILE}" || return 1
         else
-            # Interrupted before anything was stored: start the setup again.
+            # Interrupted before the credentials were rewritten: discard the
+            # pending key and redo the setup or migration from the old state.
             rm -f "${PENDING_KEY_FILE}"
         fi
     fi
@@ -735,7 +755,8 @@ require_name() {
         return 1
     fi
     if ! is_valid_name "$1"; then
-        err "Invalid variable name: use letters, digits and underscores, not starting with a digit."
+        err "Invalid variable name: use letters, digits and underscores, not starting with a digit,"
+        err "and not a name that controls the shell or program loading (PATH, LD_PRELOAD, ...)."
         return 1
     fi
 }
@@ -857,10 +878,14 @@ run_with_creds() {
     SESSION_PASS=""
     text=""
     for (( i = 0; i < ${#names[@]}; i++ )); do
-        export "${names[i]}=${values[i]}"
+        if ! export "${names[i]}=${values[i]}"; then
+            err "Cannot set ${names[i]} in the environment."
+            exit 1
+        fi
     done
+    ulimit -Sc "${CORE_LIMIT}" 2>/dev/null || true
     trap - EXIT HUP INT TERM
-    exec "$@"
+    exec -- "$@"
 }
 
 export_creds() {
@@ -870,6 +895,10 @@ export_creds() {
     warn "This prints every credential in clear text; it ends up in your scrollback and in any pipe or log."
     while IFS= read -r name; do
         [ -n "${name}" ] || continue
+        if ! is_valid_name "${name}"; then
+            warn "Skipping ${name}: reserved name."
+            continue
+        fi
         value=$(cred_get "${text}" "${name}") || return 1
         printf 'export %s=%q\n' "${name}" "${value}"
     done < <(cred_names "${text}")
@@ -937,7 +966,7 @@ reset_store() {
         mv "${f}" "${bak}" || return 1
         info "Backed up ${f} to ${bak}"
     done
-    if [ -n "$(ls "${LEGACY_MASTER_KEY_FILE}".*.bak "${LEGACY_SSH_BACKUP}".*.bak 2>/dev/null || true)" ]; then
+    if [ -n "$(ls "${LEGACY_MASTER_KEY_FILE}".[0-9]*.bak "${LEGACY_SSH_BACKUP}".[0-9]*.bak 2>/dev/null || true)" ]; then
         warn "The backups of ${LEGACY_MASTER_KEY_FILE##*/} are UNENCRYPTED keys; delete them once you no longer need the old data."
     fi
     secure_rm "${PENDING_KEY_FILE}" "${LEGACY_HASH_FILE}" "${LEGACY_SSH_SALT}" "${LEGACY_SSH_SIG}" \
@@ -1024,7 +1053,7 @@ Usage:
 
 Add to your shell config:
   if command -v ${name} >/dev/null 2>&1; then
-    eval "$(${name} completion bash)"  # or zsh
+    eval "\$(${name} completion bash)"  # or zsh
   fi
 
 Credential names are completed from a names-only cache that list/add/remove
