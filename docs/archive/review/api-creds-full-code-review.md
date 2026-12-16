@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 3
+Review round: 4
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -49,6 +49,18 @@ Preserved verbatim in each expert's raw output; summary of triggered rules:
 - Functionality: R3 (F3), R5 (F8), R16 (F9,F14), R18 (F10), R25 (F6), R29 (F16), R31 (reset), R38 (F7), R39 (F4,F9), R40 (F5), R41 (F6), R44 (F3,F4,F12), R47 (F5), R49 (F6), R55 (F5); others N/A.
 - Security: R2 (F6), R3 (F1), R5 (F8), R25 (F5), R31 (F9), R39 (F5,F8), R41 (F3), R47 (F1), R49 (F3,F5,F8,F14), R51 (F13), RS1 (F4), RS3 (F1), RS4 checked clean, RS5 (F6), RS6 (F1); others N/A.
 - Testing: R3, R16, R25, R38, R40, R41, R44, R50 observed; RT2 applied; RT1, RT3-RT11 N/A (no tests exist).
+
+### Round 4 findings (commit fbd83d6)
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| F1 | Major | An entry stored before its name became reserved can be listed but not removed | `require_name NAME allow-reserved` is used by `remove`; `export` skips such entries with a remove hint. Test: `preexisting_reserved_entry_removable`. |
+| F2 | Minor | Migration reported reserved names as "not a valid variable name" | The message now says the name is reserved. |
+| F3 / S15 | Minor | zsh prompt variables and Java/glibc/OpenSSL loader hooks were not reserved | Added PROMPT, RPROMPT, RPS*, SPROMPT, GCONV_PATH, OPENSSL_CONF, JAVA_TOOL_OPTIONS, _JAVA_OPTIONS and JDK_JAVA_OPTIONS. Test: `zsh_prompt_names_refused`. Plain configuration names (PAGER, GIT_*, LANG, ...) stay allowed, because no code-redirection vector was reproduced. |
+| T-R4-1 | Minor | The core-limit restore was untested | Test: `run_restores_core_limit`. |
+| T-R4-2 | Minor | The `export` reserved-name skip was untested | Covered by `preexisting_reserved_entry_removable`. The `run` export-failure branch can only be reached with a reserved name, which run never exports, so it is accepted as untested. |
+
+Mutation proof: removing `allow-reserved`, the core-limit restore, or the zsh names turns the respective test red. 58/58 pass.
 
 ## Environment Verification Report
 N/A — no environment constraints declared in Phase 1. ssh-agent paths were not executed by any expert.

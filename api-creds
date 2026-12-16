@@ -276,6 +276,8 @@ ct_equal() {
 is_reserved_name() {
     case "$1" in
         PATH|IFS|CDPATH|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|GLOBIGNORE|PROMPT_COMMAND|PS[0-9]|\
+        PROMPT|PROMPT[0-9]|RPROMPT|RPS[0-9]|SPROMPT|\
+        GCONV_PATH|OPENSSL_CONF|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|\
         HOME|SHELL|USER|LOGNAME|TERM|TMPDIR|UID|EUID|PPID|FUNCNEST|ZDOTDIR|\
         BASH|BASH_*|LD_*|DYLD_*|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|PERL5OPT|PERL5LIB|RUBYOPT|RUBYLIB)
             return 0 ;;
@@ -393,7 +395,11 @@ convert_legacy_text() {
             if [ "${API_CREDS_DROP_INVALID_ENTRIES:-}" = 1 ]; then
                 warn "Dropping legacy entry $(printf '%q' "${name}"): not a valid variable name."
             else
-                err "Legacy entry $(printf '%q' "${name}") is not a valid variable name and cannot be converted."
+                if is_reserved_name "${name}"; then
+                    err "Legacy entry ${name} uses a reserved name (it controls the shell or program loading) and cannot be converted."
+                else
+                    err "Legacy entry $(printf '%q' "${name}") is not a valid variable name and cannot be converted."
+                fi
                 invalid=1
             fi
             continue
@@ -749,14 +755,19 @@ ensure_store() {
 
 # --- Commands ---------------------------------------------------------------
 
+# require_name NAME [allow-reserved]: remove passes allow-reserved so an entry
+# stored before a name became reserved can still be deleted.
 require_name() {
     if [ -z "${1:-}" ]; then
         err "Please specify a variable name."
         return 1
     fi
-    if ! is_valid_name "$1"; then
-        err "Invalid variable name: use letters, digits and underscores, not starting with a digit,"
-        err "and not a name that controls the shell or program loading (PATH, LD_PRELOAD, ...)."
+    if [[ ! $1 =~ ${NAME_RE} ]]; then
+        err "Invalid variable name: use letters, digits and underscores, not starting with a digit."
+        return 1
+    fi
+    if [ "${2:-}" != "allow-reserved" ] && is_reserved_name "$1"; then
+        err "$1 is reserved: it controls the shell or program loading (PATH, LD_PRELOAD, ...)."
         return 1
     fi
 }
@@ -810,7 +821,7 @@ add_cred() {
 
 remove_cred() {
     local name=${1:-} text
-    require_name "${name}" || return 1
+    require_name "${name}" allow-reserved || return 1
     ensure_store || return 1
     text=$(read_store) || return 1
     if ! cred_get "${text}" "${name}" >/dev/null; then
@@ -896,7 +907,7 @@ export_creds() {
     while IFS= read -r name; do
         [ -n "${name}" ] || continue
         if ! is_valid_name "${name}"; then
-            warn "Skipping ${name}: reserved name."
+            warn "Skipping ${name}: reserved name. Remove it with '${PROG} remove ${name}'."
             continue
         fi
         value=$(cred_get "${text}" "${name}") || return 1

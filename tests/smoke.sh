@@ -646,6 +646,34 @@ t_completion_help_runs_nothing() {
     printf '%s' "${out}" | grep -qF 'eval "$(api-creds completion bash)"'
 }
 
+t_preexisting_reserved_entry_removable() {
+    new_env
+    seed secret
+    # An entry stored by an earlier build, before ENV became reserved
+    rewrite_store_plaintext "ENV${TAB_CHAR}$(printf 'x' | openssl base64 -A)"$'\n'
+    local out
+    out=$(printf '%s\n' "${PW}" | ac export 2>/dev/null) || return 1
+    [ "${out}" = "export FOO=secret" ] || return 1
+    ! printf '%s\n' "${PW}" | ac use ENV >/dev/null 2>&1 || return 1
+    printf '%s\n' "${PW}" | ac remove ENV >/dev/null 2>&1 || return 1
+    [ "$(printf '%s\n' "${PW}" | ac list 2>/dev/null)" = $'Registered credentials:\n  FOO' ]
+}
+
+t_zsh_prompt_names_refused() {
+    new_env
+    seed secret
+    ! printf '%s\n' "${PW}" | ac add RPROMPT x >/dev/null 2>&1 || return 1
+    ! printf '%s\n' "${PW}" | ac add PROMPT x >/dev/null 2>&1
+}
+
+t_run_restores_core_limit() {
+    new_env
+    seed secret
+    local out
+    out=$(ulimit -Sc 1234 2>/dev/null && printf '%s\n' "${PW}" | ac run FOO -- bash -c 'ulimit -Sc' 2>/dev/null) || return 77
+    [ "${out}" = "1234" ]
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^t_'); do
     check "${t#t_}" "${t}"
 done
