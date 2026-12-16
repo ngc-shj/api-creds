@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 1
+Review round: 2
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -54,4 +54,40 @@ Preserved verbatim in each expert's raw output; summary of triggered rules:
 N/A — no environment constraints declared in Phase 1. ssh-agent paths were not executed by any expert.
 
 ## Resolution Status
-Pending — awaiting user decision on fix scope (see conversation).
+
+### Round 1 (commit 1be6306)
+User decisions: remove SSH-Agent mode; fix all Critical and Major findings, including the on-disk format change, with migration.
+- C1: values are stored as base64 records, emitted with `printf %q`, and names are validated. Fixed.
+- C2: SSH-Agent mode removed; old stores are migrated. Fixed.
+- C3: secrets reach openssl through `-pass fd:3`. Fixed.
+- C4: messages go to stderr. Fixed.
+- C5: the hash file is replaced by a marker plus PBKDF2 600k. Fixed.
+- M1 and M7: `commit_store` makes changes atomic and recoverable; `reset` needs a typed confirmation. Fixed.
+- M2, M3, M4, M8, M9, M10, M11 and M12: fixed by the rewrite.
+- M5 and M6: PBKDF2 600k and encrypt-then-MAC. Fixed.
+- Minors m1 to m9: fixed. m10: tests/smoke.sh added.
+
+### Round 2 findings
+Sources: three experts, plus an external review the user pasted (X1–X5).
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| F1 | Critical | The released 1.0 store (plaintext `.master.key`) was deleted with no migration | `migrate_plaintext_key` now covers 1.0. The real 1.0 script was used to build a store, and that store migrated. |
+| X1 / F6 | Major (High) | No lock, so concurrent add or rotate lost updates or corrupted the store | `acquire_lock` holds `flock` or perl `flock` on fd 9 for the whole command. The lock is released before `run` execs. `sync` runs before each rename. |
+| S1 | Major | A planted `ssh_config` and `.master.key.bak` on a v2 store could substitute the key | Plaintext keys are adopted only when no v2 key file exists. Leftover files are removed only after a MAC-verified unlock. |
+| S2 | Major | Migration re-wrapped the old plaintext key | Every migration now generates a new master key. |
+| F2 | Major | Invalid legacy entries were silently dropped | Migration now refuses, naming each entry. `API_CREDS_DROP_INVALID_ENTRIES=1` drops them explicitly. |
+| X2 | Medium | A missing or empty credentials file was accepted as an empty store | It is an error when a master key exists; only the v1 formats accept it. An interrupted first setup restarts cleanly. |
+| X3 | Medium | Existing file modes were not repaired | `ensure_dirs` refuses symlinks and files that are not owned by the user, and forces mode 600. |
+| X4 | Medium | An 8-character passphrase was accepted | The minimum is now 12. Argon2id is not available in LibreSSL, so PBKDF2 600k is kept. |
+| X5 / S3 | Low / Minor | Code injection into completion through the program name or the names cache | The program name is validated against `PROG_RE`, and cache lines are filtered to valid names. |
+| A1 | Major | Rotation half-committed when the pending path was not a file, with a false "previous key" message | `ensure_dirs` rejects a non-regular pending path, and a failed final rename now reports the real state. |
+| S5, S6, S7, S8, S9 | Minor | Pending checks, symlink shred, secrets held by `run`'s parent, name echo, reset of plaintext keys | Fixed: `run` now `exec`s; `ulimit -c 0`; `secure_rm` never shreds through a link; the name is not echoed; `reset` moves plaintext keys to `.bak` with a warning. |
+| F5, F7, F8 | Minor | `run` hint, NUL-byte warning, missing reset hint | Fixed. |
+| F3, F4 | Minor | The README and the fixtures did not cover 1.0 | Fixed with a v0 fixture and README "Upgrading from 1.x". |
+| T1 to T6 | Major / Minor | Test gaps: MAC versus padding, self-test, temp files, failure paths, export, run, zsh, deny/allow pairs | Fixed with 22 new or rewritten cases (45 total). |
+| F9, S4 | Minor | Plaintext names cache; v1 data has no integrity | Accepted. Names are not secret and the directory is 700. The README and the post-migration message tell users to check `list`. |
+
+Mutation proof (RT7): each of these mutants turned its named test red: lock, missing-credentials guard, permission repair, symlink refusal, record validation, HMAC self-test, new key at migration, S1 ordering, program-name check, cache filter, passphrase minimum, invalid legacy entry. The round-1 set was also re-verified by the Testing expert.
+
+Environment: 45/45 pass with OpenSSL 4.0.3 and with LibreSSL 3.3.6 and no `shred` (bash 3.2.57, macOS). GNU/Linux and the `flock(1)` path were not executed.

@@ -55,6 +55,7 @@ unset __api_creds_self
 
 set -euo pipefail
 umask 077
+ulimit -c 0 2>/dev/null || true  # keep decrypted secrets out of core dumps
 
 PROG=$(basename "$0")
 
@@ -70,9 +71,12 @@ ENCRYPTED_KEY_FILE="${DATA_DIR}/.master.key.enc"
 # Holds a new wrapped key between the two renames of commit_store
 PENDING_KEY_FILE="${DATA_DIR}/.master.key.enc.new"
 NAMES_CACHE="${STATE_DIR}/names"  # credential names only, read by shell completion
+LOCK_FILE="${DATA_DIR}/.lock"
 LOG_FILE="${STATE_DIR}/api-creds.log"
 
-# Pre-v2 artifacts, removed by migration
+# Pre-v2 artifacts, removed by migration. Version 1.0 kept the master key in
+# plaintext in .master.key; the unreleased passphrase/SSH-Agent variant used the
+# other files.
 LEGACY_MASTER_KEY_FILE="${DATA_DIR}/.master.key"
 LEGACY_HASH_FILE="${DATA_DIR}/.passphrase.hash"
 LEGACY_SSH_CONFIG="${CONFIG_DIR}/ssh_config"
@@ -83,7 +87,7 @@ LEGACY_SSH_SIG="${DATA_DIR}/.master.key.sig"
 readonly WRAP_ITER=600000   # PBKDF2 for the passphrase (OWASP floor for PBKDF2-HMAC-SHA256)
 readonly DATA_ITER=10000    # the data key is 256 random bits; iterations add no strength
 readonly LEGACY_ITER=10000
-readonly MIN_PASS_LEN=8
+readonly MIN_PASS_LEN=12
 readonly KEY_MAGIC="ACK2"
 readonly CRED_MAGIC="ACv2:"
 readonly MK_MARKER="api-creds-mk-v2"
@@ -92,11 +96,13 @@ readonly TAB=$'\t'
 readonly NAME_RE='^[A-Za-z_][A-Za-z0-9_]*$'
 readonly RECORD_RE="^[A-Za-z_][A-Za-z0-9_]*${TAB}[A-Za-z0-9+/]*={0,2}\$"
 readonly MASTER_KEY_RE='^[A-Za-z0-9+/]{43}=$'
+readonly PROG_RE='^[A-Za-z0-9._-]+$'
 
 MASTER_KEY=""
 SESSION_PASS=""
 STORE_LEGACY=0
 HMAC_VERIFIED=0
+COMMIT_IN_DOUBT=0
 NEW_TEMP=""
 TMP_FILES=()
 
@@ -121,6 +127,10 @@ secure_rm() {
     local f
     for f in "$@"; do
         [ -e "${f}" ] || [ -L "${f}" ] || continue
+        if [ -L "${f}" ]; then
+            rm -f "${f}"
+            continue
+        fi
         if command -v shred >/dev/null 2>&1 && shred -u "${f}" 2>/dev/null; then
             continue
         fi
@@ -156,10 +166,50 @@ ensure_dirs() {
         fi
         chmod 700 "${dir}"
     done
-    if [ -f "${LOG_FILE}" ]; then
-        chmod 600 "${LOG_FILE}"
-    fi
+    # Files restored from a backup or copied by hand may have lost their mode.
+    local f
+    for f in "${CRED_FILE}" "${ENCRYPTED_KEY_FILE}" "${PENDING_KEY_FILE}" "${NAMES_CACHE}" \
+        "${LOG_FILE}" "${LOCK_FILE}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_BACKUP}"; do
+        if [ -L "${f}" ]; then
+            err "${f} is a symbolic link; refusing to use it."
+            return 1
+        fi
+        [ -e "${f}" ] || continue
+        if [ ! -f "${f}" ] || [ ! -O "${f}" ]; then
+            err "${f} is not a regular file owned by you; refusing to use it."
+            return 1
+        fi
+        chmod 600 "${f}" || { err "Cannot restrict the permissions of ${f}."; return 1; }
+    done
 }
+
+# Serialises every command that reads or writes the store, from unlock to the
+# last rename. The lock belongs to the open file description behind fd 9, so the
+# kernel drops it when the process exits, even on a crash: no stale lock remains.
+acquire_lock() {
+    exec 9>>"${LOCK_FILE}" || { err "Cannot open ${LOCK_FILE}."; return 1; }
+    if command -v flock >/dev/null 2>&1; then
+        flock -w 60 9 && return 0
+    elif command -v perl >/dev/null 2>&1; then
+        # perl locks the description it inherited on fd 9; the lock outlives perl
+        # because this shell keeps fd 9 open.
+        perl -MFcntl=:flock -e 'open(my $fh, ">&=", 9) or exit 2;
+            for (1 .. 600) { exit 0 if flock($fh, LOCK_EX | LOCK_NB); select(undef, undef, undef, 0.1) }
+            exit 1' && return 0
+    else
+        err "Neither flock nor perl is available to lock the store."
+        return 1
+    fi
+    err "Another ${PROG} command is still using the store; gave up waiting."
+    return 1
+}
+
+release_lock() { exec 9>&-; }
+
+# Orders the data blocks of a new file before the rename that publishes it.
+# sync takes no file argument on macOS, so this flushes everything; a failure
+# only weakens power-loss ordering, it cannot corrupt anything by itself.
+flush() { sync 2>/dev/null || true; }
 
 # --- Crypto primitives ------------------------------------------------------
 
@@ -268,7 +318,8 @@ wrap_key_to() {
 unwrap_key() {
     local file=$1 pass=$2 plain key trimmed
     if ! key_file_is_legacy "${file}"; then
-        plain=$(tail -c +$(( ${#KEY_MAGIC} + 2 )) "${file}" | aes -d "${pass}" "${WRAP_ITER}" 2>/dev/null) || return 1
+        # The group swallows bash's "ignored null byte" warning for garbage output.
+        { plain=$(tail -c +$(( ${#KEY_MAGIC} + 2 )) "${file}" | aes -d "${pass}" "${WRAP_ITER}"); } 2>/dev/null || return 1
         [ "${plain%%$'\n'*}" = "${MK_MARKER}" ] || return 1
         key=${plain#*$'\n'}
     else
@@ -279,8 +330,8 @@ unwrap_key() {
         # because openssl reads only the first line there.
         trimmed=${pass#"${pass%%[![:space:]]*}"}
         trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
-        key=$(API_CREDS_LEGACY_PASS=$'\n'"${trimmed}" openssl enc -aes-256-cbc -pbkdf2 \
-            -iter "${LEGACY_ITER}" -d -in "${file}" -pass env:API_CREDS_LEGACY_PASS 2>/dev/null) || return 1
+        { key=$(API_CREDS_LEGACY_PASS=$'\n'"${trimmed}" openssl enc -aes-256-cbc -pbkdf2 \
+            -iter "${LEGACY_ITER}" -d -in "${file}" -pass env:API_CREDS_LEGACY_PASS); } 2>/dev/null || return 1
     fi
     is_master_key "${key}" || return 1
     printf '%s\n' "${key}"
@@ -313,7 +364,7 @@ validate_store_text() {
 
 # v1 stored NAME="value" with no escaping; strip exactly one pair of quotes.
 convert_legacy_text() {
-    local line name value b64 out=${STORE_HEADER}
+    local line name value b64 out=${STORE_HEADER} invalid=0
     while IFS= read -r line; do
         case "${line}" in
             ""|"#"*) continue ;;
@@ -323,12 +374,22 @@ convert_legacy_text() {
         value=${value#\"}
         value=${value%\"}
         if ! is_valid_name "${name}" || [ "${name}" = "${line}" ]; then
-            warn "Skipping an unusable legacy entry with an invalid name."
+            if [ "${API_CREDS_DROP_INVALID_ENTRIES:-}" = 1 ]; then
+                warn "Dropping legacy entry $(printf '%q' "${name}"): not a valid variable name."
+            else
+                err "Legacy entry $(printf '%q' "${name}") is not a valid variable name and cannot be converted."
+                invalid=1
+            fi
             continue
         fi
         b64=$(printf '%s' "${value}" | openssl base64 -A) || return 1
         out+=$'\n'"${name}${TAB}${b64}"
     done < <(printf '%s\n' "$1")
+    if [ ${invalid} = 1 ]; then
+        err "Remove or rename these entries with the previous version first, or rerun with"
+        err "API_CREDS_DROP_INVALID_ENTRIES=1 to drop them (their values are lost)."
+        return 1
+    fi
     printf '%s\n' "${out}"
 }
 
@@ -336,15 +397,22 @@ convert_legacy_text() {
 decrypt_creds() {
     local file=$1 key=$2 allow_legacy=$3 text
     if [ ! -s "${file}" ]; then
-        printf '%s\n' "${STORE_HEADER}"
-        return 0
+        # Older versions left an empty or absent file for an empty store. In v2
+        # a store always has a credentials file, so absence means data loss.
+        if [ "${allow_legacy}" = 1 ]; then
+            printf '%s\n' "${STORE_HEADER}"
+            return 0
+        fi
+        err "${file} is missing or empty although a master key exists."
+        err "Restore it from a backup, or run '${PROG} reset' to start over."
+        return 1
     fi
     if [ "$(head -c ${#CRED_MAGIC} "${file}")" = "${CRED_MAGIC}" ]; then
         if ! cred_mac_ok "${file}" "${key}"; then
             err "Integrity check failed: ${file} was modified or does not belong to this master key."
             return 1
         fi
-        text=$(tail -c +$(( ${#CRED_MAGIC} + 66 )) "${file}" | aes -d "${key}" "${DATA_ITER}" 2>/dev/null) || {
+        { text=$(tail -c +$(( ${#CRED_MAGIC} + 66 )) "${file}" | aes -d "${key}" "${DATA_ITER}"); } 2>/dev/null || {
             err "Failed to decrypt ${file}."
             return 1
         }
@@ -354,7 +422,7 @@ decrypt_creds() {
         fi
         printf '%s\n' "${text}"
     elif [ "${allow_legacy}" = 1 ]; then
-        text=$(aes -d "${key}" "${LEGACY_ITER}" < "${file}" 2>/dev/null) || {
+        { text=$(aes -d "${key}" "${LEGACY_ITER}" < "${file}"); } 2>/dev/null || {
             err "Failed to decrypt the legacy credentials file ${file}."
             return 1
         }
@@ -438,13 +506,16 @@ write_store() {
     new_temp "${CRED_FILE}" || return 1
     tmp=${NEW_TEMP}
     encrypt_creds_to "${text}" "${MASTER_KEY}" "${tmp}" || { err "Failed to encrypt credentials."; return 1; }
+    flush
     mv -f "${tmp}" "${CRED_FILE}" || return 1
     update_names_cache "${text}"
 }
 
-# commit_store KEY PASS TEXT: atomically switch to (KEY wrapped by PASS, TEXT).
+# commit_store KEY PASS TEXT: switch to (KEY wrapped by PASS, TEXT) so that an
+# interruption at any point leaves a readable store.
 # Order: wrapped key -> PENDING, credentials -> CRED_FILE, PENDING -> key file.
 # finish_pending_commit completes or discards an interruption between steps.
+# The fixed PENDING name is safe because acquire_lock admits one writer.
 commit_store() {
     local key=$1 pass=$2 text=$3 cred_tmp key_tmp check
     new_temp "${CRED_FILE}" || return 1
@@ -463,9 +534,19 @@ commit_store() {
         err "The new master key file does not read back; nothing was changed."
         return 1
     fi
+    flush
     mv -f "${key_tmp}" "${PENDING_KEY_FILE}" || return 1
+    flush
     mv -f "${cred_tmp}" "${CRED_FILE}" || return 1
-    mv -f "${PENDING_KEY_FILE}" "${ENCRYPTED_KEY_FILE}" || return 1
+    flush
+    if ! mv -f "${PENDING_KEY_FILE}" "${ENCRYPTED_KEY_FILE}"; then
+        # The credentials are already under the new key; the next unlock
+        # promotes the pending key (finish_pending_commit).
+        err "Could not install the new key file; it is kept as ${PENDING_KEY_FILE} and the next command completes the update."
+        COMMIT_IN_DOUBT=1
+        return 1
+    fi
+    flush
     MASTER_KEY=${key}
     SESSION_PASS=${pass}
     STORE_LEGACY=0
@@ -476,7 +557,7 @@ finish_pending_commit() {
     [ -f "${PENDING_KEY_FILE}" ] || return 0
     local new_key
     if new_key=$(unwrap_key "${PENDING_KEY_FILE}" "${SESSION_PASS}") \
-        && { [ ! -s "${CRED_FILE}" ] || cred_mac_ok "${CRED_FILE}" "${new_key}"; }; then
+        && cred_mac_ok "${CRED_FILE}" "${new_key}"; then
         mv -f "${PENDING_KEY_FILE}" "${ENCRYPTED_KEY_FILE}" || return 1
         MASTER_KEY=${new_key}
         STORE_LEGACY=0
@@ -505,27 +586,51 @@ initialise_store() {
     info "Master key created and encrypted."
 }
 
-migrate_legacy_store() {
-    local text backups
-    info "Upgrading the credential store to format v2 (stronger key derivation, integrity check)..."
-    text=$(decrypt_creds "${CRED_FILE}" "${MASTER_KEY}" 1) || return 1
-    commit_store "${MASTER_KEY}" "${SESSION_PASS}" "${text}" || return 1
-    secure_rm "${LEGACY_HASH_FILE}"
+# migrate_to_v2 OLD_KEY PASS: re-encrypt a legacy store under a NEW master key,
+# so copies of the old key (kept unencrypted on disk by older versions, and
+# possibly in backups or snapshots) do not open the upgraded store.
+migrate_to_v2() {
+    local old_key=$1 pass=$2 text new_key
+    if ! text=$(decrypt_creds "${CRED_FILE}" "${old_key}" 1); then
+        err "The old store could not be converted; nothing was changed."
+        return 1
+    fi
+    new_key=$(openssl rand -base64 32) || return 1
+    commit_store "${new_key}" "${pass}" "${text}" || return 1
+    remove_legacy_artifacts
     log "INFO" "Store upgraded to v2"
-    info "Upgrade complete."
-    backups=$(ls "${ENCRYPTED_KEY_FILE}".*.bak "${LEGACY_SSH_SIG}".*.bak "${LEGACY_SSH_SALT}".*.bak 2>/dev/null || true)
-    if [ -n "${backups}" ]; then
-        info "Old key backups from previous rotations still exist and still open old copies of your data:"
-        info "${backups}"
+    info "Upgrade complete. The old format had no integrity protection: check your credentials with '${PROG} list'."
+    report_old_backups
+}
+
+migrate_legacy_store() {
+    info "Upgrading the credential store to format v2 (new master key, stronger key derivation, integrity check)..."
+    migrate_to_v2 "${MASTER_KEY}" "${SESSION_PASS}"
+}
+
+report_old_backups() {
+    local plain encrypted
+    plain=$(ls "${LEGACY_MASTER_KEY_FILE}".*.bak 2>/dev/null || true)
+    encrypted=$(ls "${ENCRYPTED_KEY_FILE}".*.bak "${LEGACY_SSH_SIG}".*.bak "${LEGACY_SSH_SALT}".*.bak 2>/dev/null || true)
+    if [ -n "${plain}" ]; then
+        warn "These backups from older versions hold UNENCRYPTED master keys that open old copies of your data:"
+        info "${plain}"
+    fi
+    if [ -n "${encrypted}" ]; then
+        info "These key backups from older versions still open old copies of your data:"
+        info "${encrypted}"
+    fi
+    if [ -n "${plain}${encrypted}" ]; then
         info "Delete them once you no longer need them."
     fi
 }
 
-# SSH-Agent mode kept the master key in plaintext (.master.key.bak) and used the
-# signature only as a yes/no check, so it protected nothing. Move such a store
-# to passphrase protection and destroy the plaintext key.
-migrate_ssh_mode() {
-    local key="" candidate src pass text
+# Version 1.0 kept the master key in plaintext (.master.key). The unreleased
+# SSH-Agent mode did too (.master.key.bak), using the signature only as a yes/no
+# check. Move such a store to passphrase protection under a new key; the old
+# files are removed only after the new store is committed.
+migrate_plaintext_key() {
+    local key="" candidate src pass
     for src in "${LEGACY_SSH_BACKUP}" "${LEGACY_MASTER_KEY_FILE}"; do
         [ -f "${src}" ] || continue
         candidate=$(head -n 1 "${src}")
@@ -535,19 +640,35 @@ migrate_ssh_mode() {
         fi
     done
     if [ -z "${key}" ]; then
-        err "SSH-Agent mode is no longer supported, and its master key (${LEGACY_SSH_BACKUP}) is missing or invalid."
+        err "The unencrypted master key of the old store (${LEGACY_MASTER_KEY_FILE} or ${LEGACY_SSH_BACKUP}) is missing or invalid."
         err "The stored credentials cannot be recovered. Run '${PROG} reset' to start over."
         return 1
     fi
-    info "SSH-Agent mode has been removed: it kept your master key unencrypted on disk."
-    info "Your credentials will now be protected by a passphrase."
+    info "Your master key is stored unencrypted on disk (version 1.0 or SSH-Agent mode)."
+    info "The store will be re-encrypted under a new master key protected by a passphrase."
     pass=$(new_passphrase "Create a passphrase for encrypting your API credentials:") || return 1
-    text=$(decrypt_creds "${CRED_FILE}" "${key}" 1) || return 1
-    commit_store "${key}" "${pass}" "${text}" || return 1
+    if ! migrate_to_v2 "${key}" "${pass}"; then
+        err "If the old key does not match ${CRED_FILE}, run '${PROG} reset' to start over."
+        return 1
+    fi
+}
+
+has_legacy_artifacts() {
+    local f
+    for f in "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_BACKUP}" "${LEGACY_SSH_CONFIG}" \
+        "${LEGACY_SSH_SALT}" "${LEGACY_SSH_SIG}" "${LEGACY_HASH_FILE}"; do
+        [ -e "${f}" ] && return 0
+    done
+    return 1
+}
+
+# Deletes the files of older versions, among them unencrypted master keys.
+# Callers ensure the v2 store opens first, so none of them is still needed.
+remove_legacy_artifacts() {
+    has_legacy_artifacts || return 0
     secure_rm "${LEGACY_SSH_BACKUP}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_SALT}" \
         "${LEGACY_SSH_SIG}" "${LEGACY_HASH_FILE}" "${LEGACY_SSH_CONFIG}"
-    log "INFO" "Migrated from SSH-Agent mode"
-    info "Migration complete; the unencrypted master key was deleted."
+    info "Removed the files of an older version, including any unencrypted master key."
 }
 
 unlock() {
@@ -567,6 +688,9 @@ unlock() {
     finish_pending_commit || return 1
     if [ "${STORE_LEGACY}" = 1 ]; then
         migrate_legacy_store || return 1
+    elif has_legacy_artifacts && cred_mac_ok "${CRED_FILE}" "${MASTER_KEY}"; then
+        # Left over by a migration interrupted after its commit.
+        remove_legacy_artifacts
     fi
     log "INFO" "Authentication successful"
 }
@@ -574,19 +698,24 @@ unlock() {
 ensure_store() {
     [ -n "${MASTER_KEY}" ] && return 0
     ensure_dirs || return 1
-    if legacy_ssh_enabled; then
-        migrate_ssh_mode
-        return
-    fi
-    if [ -f "${LEGACY_MASTER_KEY_FILE}" ]; then
-        warn "Removing a plaintext master key left behind by an older version."
-        secure_rm "${LEGACY_MASTER_KEY_FILE}"
-    fi
+    acquire_lock || return 1
     if [ ! -f "${ENCRYPTED_KEY_FILE}" ] && [ -f "${PENDING_KEY_FILE}" ]; then
-        # Interrupted first commit: credentials were written with the pending key.
-        mv -f "${PENDING_KEY_FILE}" "${ENCRYPTED_KEY_FILE}" || return 1
+        if [ -s "${CRED_FILE}" ]; then
+            # Interrupted first commit after the credentials were written with
+            # the pending key; unlock verifies both.
+            mv -f "${PENDING_KEY_FILE}" "${ENCRYPTED_KEY_FILE}" || return 1
+        else
+            # Interrupted before anything was stored: start the setup again.
+            rm -f "${PENDING_KEY_FILE}"
+        fi
     fi
     if [ ! -f "${ENCRYPTED_KEY_FILE}" ]; then
+        # Only a store without a v2 key may adopt an unencrypted legacy key: on a
+        # v2 store such files are leftovers (or planted) and are never trusted.
+        if legacy_ssh_enabled || [ -f "${LEGACY_MASTER_KEY_FILE}" ]; then
+            migrate_plaintext_key
+            return
+        fi
         if [ -s "${CRED_FILE}" ]; then
             err "The master key file ${ENCRYPTED_KEY_FILE} is missing but ${CRED_FILE} exists."
             err "Refusing to create a new key that could not read it. Restore the key file, or run '${PROG} reset'."
@@ -606,7 +735,7 @@ require_name() {
         return 1
     fi
     if ! is_valid_name "$1"; then
-        err "Invalid variable name '$1': use letters, digits and underscores, not starting with a digit."
+        err "Invalid variable name: use letters, digits and underscores, not starting with a digit."
         return 1
     fi
 }
@@ -686,7 +815,7 @@ use_cred() {
 }
 
 run_with_creds() {
-    local text value i rc=0
+    local text value i
     local names=() values=()
     if [ $# -lt 2 ]; then
         err "Usage: ${PROG} run <var_name>... [--] <command> [args...]"
@@ -704,6 +833,9 @@ run_with_creds() {
             values+=("${value}")
             shift
         else
+            if [[ $1 =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+                info "Note: $1 is not a registered credential, so it is run as the command (use -- to be explicit)."
+            fi
             break
         fi
     done
@@ -717,16 +849,18 @@ run_with_creds() {
     fi
     info "Running with credentials: ${names[*]}"
     log "INFO" "Running a command with ${#names[@]} credential(s)"
-    (
-        for (( i = 0; i < ${#names[@]}; i++ )); do
-            export "${names[i]}=${values[i]}"
-        done
-        exec "$@"
-    ) || rc=$?
-    if [ ${rc} -ne 0 ]; then
-        log "WARNING" "Command exited with status ${rc}"
-    fi
-    return ${rc}
+    # Replace this process with the command: no parent keeps the passphrase,
+    # master key or other credentials in memory while it runs, and the lock is
+    # released so other invocations need not wait for it.
+    release_lock
+    MASTER_KEY=""
+    SESSION_PASS=""
+    text=""
+    for (( i = 0; i < ${#names[@]}; i++ )); do
+        export "${names[i]}=${values[i]}"
+    done
+    trap - EXIT HUP INT TERM
+    exec "$@"
 }
 
 export_creds() {
@@ -754,6 +888,7 @@ change_passphrase() {
         err "The new master key file does not read back; passphrase unchanged."
         return 1
     fi
+    flush
     mv -f "${key_tmp}" "${ENCRYPTED_KEY_FILE}" || return 1
     SESSION_PASS=${pass}
     log "INFO" "Passphrase changed"
@@ -765,7 +900,12 @@ rotate_key() {
     ensure_store || return 1
     text=$(read_store) || return 1
     new_key=$(openssl rand -base64 32) || return 1
-    commit_store "${new_key}" "${SESSION_PASS}" "${text}" || { err "Key rotation failed; the previous key is still in use."; return 1; }
+    if ! commit_store "${new_key}" "${SESSION_PASS}" "${text}"; then
+        if [ "${COMMIT_IN_DOUBT}" = 0 ]; then
+            err "Key rotation failed; the previous key is still in use."
+        fi
+        return 1
+    fi
     log "INFO" "Master key rotated"
     info "Encryption key rotated and credentials re-encrypted."
 }
@@ -785,8 +925,9 @@ reset_store() {
         fi
     fi
     ensure_dirs || return 1
+    acquire_lock || return 1
     stamp=$(date +%Y%m%d%H%M%S)
-    for f in "${CRED_FILE}" "${ENCRYPTED_KEY_FILE}"; do
+    for f in "${CRED_FILE}" "${ENCRYPTED_KEY_FILE}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_BACKUP}"; do
         [ -f "${f}" ] || continue
         bak="${f}.${stamp}.bak"
         if [ -e "${bak}" ]; then
@@ -796,8 +937,11 @@ reset_store() {
         mv "${f}" "${bak}" || return 1
         info "Backed up ${f} to ${bak}"
     done
-    secure_rm "${PENDING_KEY_FILE}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_HASH_FILE}" \
-        "${LEGACY_SSH_BACKUP}" "${LEGACY_SSH_SALT}" "${LEGACY_SSH_SIG}" "${LEGACY_SSH_CONFIG}" "${NAMES_CACHE}"
+    if [ -n "$(ls "${LEGACY_MASTER_KEY_FILE}".*.bak "${LEGACY_SSH_BACKUP}".*.bak 2>/dev/null || true)" ]; then
+        warn "The backups of ${LEGACY_MASTER_KEY_FILE##*/} are UNENCRYPTED keys; delete them once you no longer need the old data."
+    fi
+    secure_rm "${PENDING_KEY_FILE}" "${LEGACY_HASH_FILE}" "${LEGACY_SSH_SALT}" "${LEGACY_SSH_SIG}" \
+        "${LEGACY_SSH_CONFIG}" "${NAMES_CACHE}"
     log "INFO" "Store reset"
     info "Reset complete. The next command will create a new master key."
 }
@@ -863,6 +1007,12 @@ setup_completion() {
     local name=${PROG}
     local func=${PROG//[^A-Za-z0-9_]/_}
 
+    # The name is pasted into shell code the user sources.
+    if [[ ! ${name} =~ ${PROG_RE} ]]; then
+        err "Cannot generate completion for the executable name $(printf '%q' "${name}"): use only letters, digits, '.', '_' and '-'."
+        return 1
+    fi
+
     case "${shell_type}" in
         ""|--help|-h)
             cat << HELP_TEXT
@@ -874,7 +1024,7 @@ Usage:
 
 Add to your shell config:
   if command -v ${name} >/dev/null 2>&1; then
-    source <(${name} completion bash)  # or zsh
+    eval "$(${name} completion bash)"  # or zsh
   fi
 
 Credential names are completed from a names-only cache that list/add/remove
@@ -887,7 +1037,7 @@ HELP_TEXT
 # Bash completion for ${name}
 _${func}_creds() {
   local f="\${XDG_STATE_HOME:-\$HOME/.local/state}/api-creds/names"
-  [ -r "\$f" ] && cat "\$f"
+  [ -r "\$f" ] && grep -E '^[A-Za-z_][A-Za-z0-9_]*\$' "\$f"
 }
 _${func}_completion() {
   local cur prev
@@ -938,7 +1088,7 @@ _${func}() {
     'help:Show help'
   )
   local f="\${XDG_STATE_HOME:-\$HOME/.local/state}/api-creds/names"
-  [[ -r \$f ]] && creds=(\${(f)"\$(<\$f)"})
+  [[ -r \$f ]] && creds=(\${(f)"\$(grep -E '^[A-Za-z_][A-Za-z0-9_]*\$' \$f)"})
   if (( CURRENT == 2 )); then
     _describe -t commands '${name} commands' commands
     return

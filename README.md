@@ -10,7 +10,7 @@ A security-enhanced command-line utility for securely storing and using API cred
 - **XDG Compliance** - Follows XDG Base Directory Specification for file storage
 - **Flexible Usage** - Print export commands, source it, or run a command with credentials in its environment
 - **Tab Completion** - Supports Bash and Zsh tab completion
-- **Key Rotation** - Replace the master key and re-encrypt atomically
+- **Key Rotation** - Replace the master key and re-encrypt; an interrupted rotation is completed or rolled back on the next run
 
 ## Installation
 
@@ -28,7 +28,7 @@ ln -s "$(pwd)/api-creds/api-creds" ~/.local/bin/api-creds
 api-creds completion
 ```
 
-The first command that needs the store asks you to create a passphrase (at least 8 characters).
+The first command that needs the store asks you to create a passphrase (at least 12 characters).
 
 ## Usage
 
@@ -98,7 +98,7 @@ For tab completion, add the following to your shell configuration file:
 ```bash
 # Add to ~/.bashrc
 if command -v api-creds >/dev/null 2>&1; then
-    source <(api-creds completion bash)
+    eval "$(api-creds completion bash)"
 fi
 ```
 
@@ -107,7 +107,7 @@ fi
 ```zsh
 # Add to ~/.zshrc
 if command -v api-creds >/dev/null 2>&1; then
-    source <(api-creds completion zsh)
+    eval "$(api-creds completion zsh)"
 fi
 ```
 
@@ -116,14 +116,19 @@ Completion reads a names-only cache (`$XDG_STATE_HOME/api-creds/names`), so it n
 ## Security Information
 
 - A random 256-bit master key encrypts the credentials (AES-256-CBC, encrypt-then-MAC with HMAC-SHA256). The master key is stored only encrypted with your passphrase (PBKDF2-HMAC-SHA256, 600,000 iterations).
-- Passphrases and keys are passed to OpenSSL through a pipe, never on the command line. Decrypted data stays in memory; no plaintext temporary files are written.
-- Files are created with mode 600 and directories with mode 700.
+- Passphrases and keys are passed to OpenSSL through a pipe, never on the command line (except a value you pass to `add` yourself). Decrypted data stays in memory; no plaintext temporary files are written.
+- Files are created with mode 600 and directories with mode 700. Existing files are reset to 600; a store file that is a symlink or owned by someone else is refused.
+- Commands that touch the store take an exclusive lock, so concurrent invocations cannot lose updates. `run` releases it before starting your command.
 - Threat model: this protects credentials at rest (backups, disk images, other users). It does not protect against malware running as your user while you unlock the store, and secrets exported into your shell are visible to every process you start from it.
 - Deleting old files uses `shred` when available. On SSDs and copy-on-write filesystems (APFS, btrfs) this is best-effort.
 
 ### Upgrading from 1.x
 
-Stores from version 1.x are upgraded automatically the first time you unlock them. This also removes the old passphrase hash file. SSH-Agent mode (`enable-ssh`) has been removed because it kept the master key unencrypted on disk. A store in that mode asks you to create a passphrase on the next command, then deletes the unencrypted key. Backups made by the old `rotate-key` (`*.bak`) are listed after the upgrade. They can still open old copies of your data, so delete them when you no longer need them.
+Version 1.0 kept the master key unencrypted in `.master.key`. On the next command that touches the store, api-creds asks you to create a passphrase. It then re-encrypts your credentials under a new master key and deletes the unencrypted one. The development builds with a passphrase or SSH-Agent mode (`enable-ssh`) are upgraded the same way. SSH-Agent mode has been removed because it, too, kept the master key unencrypted.
+
+- The old format had no integrity check, so look over `api-creds list` after the upgrade.
+- An entry whose name is not a valid variable name (e.g. `my-key`) stops the upgrade. Rename or remove it with the previous version, or set `API_CREDS_DROP_INVALID_ENTRIES=1` to drop it.
+- Backups made by the old `rotate-key` or `reset` (`.master.key.*.bak` and similar) are listed after the upgrade. Some of them are unencrypted keys that open old copies of your data; delete them when you no longer need them.
 
 ## File Locations
 
@@ -137,6 +142,7 @@ Following XDG Base Directory Specification:
 
 - Bash 3.2+
 - OpenSSL 1.1.1+ or LibreSSL 3.x (for `-pbkdf2`)
+- `flock` (util-linux) or `perl` for locking (macOS ships perl)
 - Optional: `shred` (GNU coreutils; `gshred` on macOS via Homebrew)
 
 ## Testing

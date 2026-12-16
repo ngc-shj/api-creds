@@ -2,7 +2,7 @@
 # Hermetic smoke tests for api-creds. Every case runs against a fresh HOME,
 # XDG_* and TMPDIR under one mktemp -d root; passphrases are piped on stdin.
 # Usage: bash tests/smoke.sh
-# shellcheck disable=SC2016  # literal $ and backticks in test values are the point
+# shellcheck disable=SC2016,SC2012  # literal $ and backticks in test values are the point; ls output is fixed names
 
 set -uo pipefail
 
@@ -10,6 +10,7 @@ SCRIPT=${API_CREDS_SCRIPT:-"$(cd "$(dirname "$0")/.." && pwd)/api-creds"}
 ROOT=$(mktemp -d)
 trap 'rm -rf "${ROOT}"' EXIT
 PW="correct horse"
+TAB_CHAR=$'\t'
 PASS=0
 FAIL=0
 
@@ -76,7 +77,8 @@ t_run_passes_value_and_exit_status() {
 t_wrong_passphrase_rejected() {
     new_env
     seed secret
-    ! printf 'wrong pass\n' | ac use FOO >/dev/null 2>&1
+    ! printf 'wrong pass\n' | ac use FOO >/dev/null 2>&1 || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
 }
 
 t_key_file_without_marker_rejected() {
@@ -138,7 +140,7 @@ t_invalid_name_rejected() {
     printf '%s\n' "${PW}" | ac add A_B v >/dev/null 2>&1
 }
 
-t_tampered_store_rejected() {
+t_corrupted_ciphertext_rejected() {
     new_env
     seed secret
     local f="${CONF}/credentials.enc" size
@@ -160,11 +162,16 @@ t_forged_mac_rejected() {
 
 t_no_plaintext_left_behind() {
     new_env
-    seed 'sk-very-secret-value'
+    local secret='sk-very-secret-value' b64
+    b64=$(printf '%s' "${secret}" | openssl base64 -A)
+    seed "${secret}"
     printf '%s\n' "${PW}" | ac run FOO -- false >/dev/null 2>&1
     printf '%s\n' "${PW}" | ac use FOO >/dev/null 2>&1
-    [ -z "$(ls -A "${TMPDIR}")" ] || return 1
-    ! grep -rq 'sk-very-secret-value' "${T}" 2>/dev/null
+    printf 'wrong pass\n' | ac use FOO >/dev/null 2>&1
+    printf '%s\n' "${PW}" | ac rotate-key >/dev/null 2>&1 || return 1
+    [ "$(ls -A "${CONF}")" = "credentials.enc" ] || return 1
+    [ "$(ls -A "${DATA}" | tr '\n' ' ')" = ".lock .master.key.enc " ] || return 1
+    ! grep -rqF -e "${secret}" -e "${b64}" "${T}" 2>/dev/null
 }
 
 t_completion_has_no_side_effects() {
@@ -277,6 +284,239 @@ t_missing_key_does_not_reinitialise() {
     rm -f "${DATA}/.master.key.enc"
     ! printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
     [ ! -e "${DATA}/.master.key.enc" ]
+}
+
+# Builds a store exactly as version 1.0 (master branch) wrote it: plaintext
+# .master.key, credentials keyed by that file.
+make_v0_store() {
+    mkdir -p "${DATA}" "${CONF}"
+    openssl rand -base64 32 > "${DATA}/.master.key"
+    printf '%s\n' "$1" | openssl enc -aes-256-cbc -e -pbkdf2 -iter 10000 -md sha256 \
+        -out "${CONF}/credentials.enc" -pass file:"${DATA}/.master.key"
+    V0_KEY=$(cat "${DATA}/.master.key")
+}
+
+t_v0_plaintext_key_migration() {
+    new_env
+    make_v0_store $'# AI API Credentials file\nFOO="v0 value"'
+    cp "${DATA}/.master.key" "${DATA}/.master.key.20240101000000.bak"
+    local err
+    err=$(printf '%s\n%s\n' "${PW}" "${PW}" | ac list 2>&1 >/dev/null) || return 1
+    [ ! -e "${DATA}/.master.key" ] || return 1
+    printf '%s' "${err}" | grep -q 'UNENCRYPTED' || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = 'export FOO=v0\ value' ]
+}
+
+t_old_plaintext_key_does_not_open_migrated_store() {
+    new_env
+    make_v0_store $'FOO="v0"'
+    printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    # An attacker holding a copy of the old key and able to drop the key file
+    printf '%s\n' "${V0_KEY}" > "${DATA}/.master.key"
+    rm -f "${DATA}/.master.key.enc"
+    ! printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    [ "$(head -c 5 "${CONF}/credentials.enc")" = "ACv2:" ]
+}
+
+t_v0_invalid_entry_refused_unless_dropped() {
+    new_env
+    make_v0_store $'FOO="ok"\nmy-key="lost"'
+    ! printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    [ -e "${DATA}/.master.key" ] || return 1
+    printf '%s\n%s\n' "${PW}" "${PW}" | API_CREDS_DROP_INVALID_ENTRIES=1 ac list >/dev/null 2>&1 || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=ok" ]
+}
+
+t_planted_legacy_key_on_v2_store_ignored() {
+    new_env
+    seed secret
+    openssl rand -base64 32 > "${DATA}/.master.key.bak"
+    printf 'ssh_agent=enabled\n' > "${CONF}/ssh_config"
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ] || return 1
+    [ ! -e "${DATA}/.master.key.bak" ] && [ ! -e "${CONF}/ssh_config" ]
+}
+
+t_missing_or_empty_credentials_fail() {
+    new_env
+    seed secret
+    mv "${CONF}/credentials.enc" "${T}/saved"
+    ! printf '%s\n' "${PW}" | ac list >/dev/null 2>&1 || return 1
+    : > "${CONF}/credentials.enc"
+    ! printf '%s\n' "${PW}" | ac list >/dev/null 2>&1 || return 1
+    mv "${T}/saved" "${CONF}/credentials.enc"
+    printf '%s\n' "${PW}" | ac list >/dev/null 2>&1
+}
+
+t_interrupted_first_setup_restarts() {
+    new_env
+    mkdir -p "${DATA}"
+    printf 'junk\n' > "${DATA}/.master.key.enc.new"
+    printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    [ ! -e "${DATA}/.master.key.enc.new" ] && [ -f "${DATA}/.master.key.enc" ]
+}
+
+t_file_permissions_repaired() {
+    new_env
+    seed secret
+    chmod 644 "${CONF}/credentials.enc" "${DATA}/.master.key.enc"
+    printf '%s\n' "${PW}" | ac list >/dev/null 2>&1 || return 1
+    [ "$(ls -l "${CONF}/credentials.enc" | cut -c1-10)" = "-rw-------" ] \
+        && [ "$(ls -l "${DATA}/.master.key.enc" | cut -c1-10)" = "-rw-------" ]
+}
+
+t_symlinked_store_file_refused() {
+    new_env
+    seed secret
+    mv "${CONF}/credentials.enc" "${T}/real.enc"
+    ln -s "${T}/real.enc" "${CONF}/credentials.enc"
+    ! printf '%s\n' "${PW}" | ac list >/dev/null 2>&1
+}
+
+t_concurrent_adds_keep_both() {
+    new_env
+    seed secret
+    local i
+    for i in 1 2 3 4; do
+        printf '%s\n' "${PW}" | ac add "K${i}" "v${i}" >/dev/null 2>&1 &
+    done
+    wait
+    local names
+    names=$(printf '%s\n' "${PW}" | ac list 2>/dev/null | tr -d ' ' | sort | tr '\n' ' ')
+    [ "${names}" = "FOO K1 K2 K3 K4 Registeredcredentials: " ]
+}
+
+t_short_passphrase_rejected() {
+    new_env
+    ! printf '%s\n%s\n' 'elevenchars' 'elevenchars' | ac list >/dev/null 2>&1 || return 1
+    printf '%s\n%s\n' 'twelve chars' 'twelve chars' | ac list >/dev/null 2>&1
+}
+
+t_completion_rejects_unsafe_program_name() {
+    new_env
+    local link="${T}/api-creds;touch pwned;#"
+    ln -s "${SCRIPT}" "${link}"
+    ! bash "${link}" completion bash >/dev/null 2>&1
+}
+
+t_completion_ignores_unsafe_cache_lines() {
+    new_env
+    mkdir -p "${XDG_STATE_HOME}/api-creds"
+    printf 'GOOD_NAME\n$(touch %s/pwned)\n' "${T}" > "${XDG_STATE_HOME}/api-creds/names"
+    local out
+    out=$(bash -c 'eval "$(bash "$1" completion bash)"; _api_creds_creds' _ "${SCRIPT}")
+    [ "${out}" = "GOOD_NAME" ] && [ ! -e "${T}/pwned" ]
+}
+
+# Re-encrypts the store's plaintext with a valid MAC, so only the record
+# validation can reject what the callback appends.
+rewrite_store_plaintext() {
+    local key mac_key plain mac
+    key=$(tail -c +6 "${DATA}/.master.key.enc" | openssl enc -aes-256-cbc -d -pbkdf2 -iter 600000 \
+        -md sha256 -pass fd:3 3< <(printf '%s\n' "${PW}") | sed -n 2p)
+    mac_key=$(printf 'api-creds mac v2' | openssl dgst -sha256 -mac HMAC \
+        -macopt hexkey:"$(printf '%s' "${key}" | od -An -v -tx1 | tr -d ' \n')" -binary | od -An -v -tx1 | tr -d ' \n')
+    plain=$(tail -c +71 "${CONF}/credentials.enc" | openssl enc -aes-256-cbc -d -pbkdf2 -iter 10000 \
+        -md sha256 -pass fd:3 3< <(printf '%s\n' "${key}"))
+    printf '%s\n%s' "${plain}" "$1" | openssl enc -aes-256-cbc -e -pbkdf2 -iter 10000 -md sha256 \
+        -pass fd:3 3< <(printf '%s\n' "${key}") > "${T}/ct"
+    mac=$(openssl dgst -sha256 -mac HMAC -macopt hexkey:"${mac_key}" -binary < "${T}/ct" | od -An -v -tx1 | tr -d ' \n')
+    { printf 'ACv2:%s\n' "${mac}"; cat "${T}/ct"; } > "${CONF}/credentials.enc"
+}
+
+t_store_with_invalid_record_rejected() {
+    new_env
+    seed secret
+    # Allow side: a valid extra record under a recomputed MAC is accepted
+    rewrite_store_plaintext "BAR${TAB_CHAR}$(printf 'b' | openssl base64 -A)"$'\n'
+    [ "$(printf '%s\n' "${PW}" | ac use BAR 2>/dev/null)" = "export BAR=b" ] || return 1
+    rewrite_store_plaintext $'BAD LINE\n'
+    ! printf '%s\n' "${PW}" | ac use FOO >/dev/null 2>&1
+}
+
+t_hmac_selftest_failure_aborts_before_writing() {
+    new_env
+    mkdir -p "${T}/shim"
+    printf '#!/bin/sh\nprintf " 00\\n"\n' > "${T}/shim/od"
+    chmod +x "${T}/shim/od"
+    local out
+    out=$(printf '%s\n%s\n' "${PW}" "${PW}" | PATH="${T}/shim:${PATH}" ac list 2>&1) && return 1
+    printf '%s' "${out}" | grep -q 'self-test' || return 1
+    [ ! -e "${DATA}/.master.key.enc" ] && [ ! -e "${CONF}/credentials.enc" ]
+}
+
+t_change_passphrase_bad_input_keeps_old() {
+    new_env
+    seed secret
+    ! printf '%s\n%s\n%s\n' "${PW}" "new passphrase" "different one" | ac change-passphrase >/dev/null 2>&1 || return 1
+    ! printf '%s\n%s\n%s\n' "${PW}" "short" "short" | ac change-passphrase >/dev/null 2>&1 || return 1
+    ! printf '%s\n%s\n%s\n' "wrong pass" "new passphrase" "new passphrase" | ac change-passphrase >/dev/null 2>&1 || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
+}
+
+t_rotate_failure_keeps_store() {
+    new_env
+    seed secret
+    local real before_key before_cred
+    real=$(command -v openssl)
+    mkdir -p "${T}/shim"
+    printf '#!/bin/sh\n[ "$1" = rand ] && exit 1\nexec "%s" "$@"\n' "${real}" > "${T}/shim/openssl"
+    chmod +x "${T}/shim/openssl"
+    before_key=$(od -An -tx1 "${DATA}/.master.key.enc")
+    before_cred=$(od -An -tx1 "${CONF}/credentials.enc")
+    ! printf '%s\n' "${PW}" | PATH="${T}/shim:${PATH}" ac rotate-key >/dev/null 2>&1 || return 1
+    [ "$(od -An -tx1 "${DATA}/.master.key.enc")" = "${before_key}" ] || return 1
+    [ "$(od -An -tx1 "${CONF}/credentials.enc")" = "${before_cred}" ] || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
+}
+
+t_pending_path_not_a_file_refused() {
+    new_env
+    seed secret
+    mkdir "${DATA}/.master.key.enc.new"
+    ! printf '%s\n' "${PW}" | ac rotate-key >/dev/null 2>&1 || return 1
+    rmdir "${DATA}/.master.key.enc.new"
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
+}
+
+t_interrupted_first_setup_with_data_recovers() {
+    new_env
+    seed secret
+    mv "${DATA}/.master.key.enc" "${DATA}/.master.key.enc.new"
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ] || return 1
+    [ ! -e "${DATA}/.master.key.enc.new" ]
+}
+
+t_ssh_mode_without_backup_fails_untouched() {
+    new_env
+    make_v1_store
+    rm -f "${DATA}/.master.key.enc" "${T}/k"
+    printf 'ssh_agent=enabled\n' > "${CONF}/ssh_config"
+    local before
+    before=$(od -An -tx1 "${CONF}/credentials.enc")
+    ! printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    [ ! -e "${DATA}/.master.key.enc" ] && [ "$(od -An -tx1 "${CONF}/credentials.enc")" = "${before}" ]
+}
+
+t_export_output() {
+    new_env
+    seed 'a b'
+    printf '%s\n' "${PW}" | ac add BAR 'x"y' >/dev/null 2>&1 || return 1
+    [ "$(printf '%s\n' "${PW}" | ac export 2>/dev/null)" = $'export FOO=a\\ b\nexport BAR=x\\"y' ]
+}
+
+t_run_multiple_names_and_unknown() {
+    new_env
+    seed v1
+    printf '%s\n' "${PW}" | ac add BAR v2 >/dev/null 2>&1 || return 1
+    [ "$(printf '%s\n' "${PW}" | ac run FOO BAR -- sh -c 'printf %s "$FOO$BAR"' 2>/dev/null)" = "v1v2" ] || return 1
+    ! printf '%s\n' "${PW}" | ac run NOPE -- true >/dev/null 2>&1
+}
+
+t_sourced_use_in_zsh() {
+    command -v zsh >/dev/null 2>&1 || return 0
+    new_env
+    seed 'z"1'
+    [ "$(printf '%s\n' "${PW}" | zsh -f -c 'source "$1" use FOO 2>/dev/null; printf %s "$FOO"' _ "${SCRIPT}")" = 'z"1' ]
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^t_'); do
