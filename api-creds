@@ -90,7 +90,15 @@ LEGACY_SSH_SIG="${DATA_DIR}/.master.key.sig"
 readonly WRAP_ITER=600000   # PBKDF2 for the passphrase (OWASP floor for PBKDF2-HMAC-SHA256)
 readonly DATA_ITER=10000    # the data key is 256 random bits; iterations add no strength
 readonly LEGACY_ITER=10000
-readonly MIN_PASS_LEN=12
+readonly MIN_PASS_LEN=15
+# Base words that head password-cracking dictionaries (NIST SP 800-63B asks for
+# a blocklist of common passwords). Matched after lower-casing and dropping
+# everything but letters, so "Password1234!" and "passwordpassword" are caught.
+readonly COMMON_PASS_WORDS="password passwort passwrd qwerty qwertz azerty letmein welcome admin
+administrator iloveyou monkey dragon master sunshine princess football baseball superman batman
+trustno shadow login secret changeme default guest hello"
+readonly PASS_SEQUENCES="abcdefghijklmnopqrstuvwxyz zyxwvutsrqponmlkjihgfedcba qwertyuiopasdfghjklzxcvbnm
+01234567890123456789 98765432109876543210"
 readonly KEY_MAGIC="ACK2"
 readonly CRED_MAGIC="ACv2:"
 readonly MK_MARKER="api-creds-mk-v2"
@@ -305,11 +313,59 @@ get_passphrase() {
     printf '%s\n' "${passphrase}"
 }
 
+# weak_passphrase P: prints why P is too easy to guess; fails when it is not.
+# Applies only to new passphrases; existing ones still unlock.
+weak_passphrase() {
+    local p=$1 letters digits rest word seq part distinct
+    if [ ${#p} -lt ${MIN_PASS_LEN} ]; then
+        echo "Passphrase must be at least ${MIN_PASS_LEN} characters."
+        return 0
+    fi
+    distinct=$(printf '%s' "${p}" | fold -w 1 | sort -u | wc -l | tr -d ' ')
+    if [ "${distinct}" -lt 5 ]; then
+        echo "Passphrase is too repetitive."
+        return 0
+    fi
+    if [[ ${p} =~ ^[0-9]+$ ]]; then
+        echo "Passphrase is only digits."
+        return 0
+    fi
+    letters=$(printf '%s' "${p}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd '[:lower:]')
+    digits=$(printf '%s' "${p}" | LC_ALL=C tr -cd '0-9')
+    # Mostly a run of digits: judge the digits, not the stray letters
+    if [ ${#letters} -lt 3 ] && [ ${#digits} -ge 8 ]; then
+        part=${digits}
+    else
+        part=${letters}
+    fi
+    [ -n "${part}" ] || return 1
+    if [ ${#part} -ge 3 ]; then
+        for seq in ${PASS_SEQUENCES}; do
+            case ${seq} in
+                *"${part}"*)
+                    echo "Passphrase is a keyboard, alphabet or digit sequence."
+                    return 0
+                    ;;
+            esac
+        done
+    fi
+    [ -n "${letters}" ] || return 1
+    rest=${letters}
+    for word in ${COMMON_PASS_WORDS}; do
+        rest=${rest//${word}/}
+    done
+    if [ -z "${rest}" ]; then
+        echo "Passphrase is built from a common password."
+        return 0
+    fi
+    return 1
+}
+
 new_passphrase() {
-    local p1 p2
+    local p1 p2 reason
     p1=$(get_passphrase "$1") || return 1
-    if [ ${#p1} -lt ${MIN_PASS_LEN} ]; then
-        err "Passphrase must be at least ${MIN_PASS_LEN} characters."
+    if reason=$(weak_passphrase "${p1}"); then
+        err "${reason} Use a longer phrase of several unrelated words."
         return 1
     fi
     p2=$(get_passphrase "Confirm passphrase:") || return 1
@@ -419,9 +475,10 @@ convert_legacy_text() {
 decrypt_creds() {
     local file=$1 key=$2 allow_legacy=$3 text
     if [ ! -s "${file}" ]; then
-        # Older versions left an empty or absent file for an empty store. In v2
-        # a store always has a credentials file, so absence means data loss.
-        if [ "${allow_legacy}" = 1 ]; then
+        # Older versions created an empty file together with the key, so only an
+        # empty file is an empty legacy store. A missing one means lost data, and
+        # migrating would delete the old key that opens a restored copy.
+        if [ "${allow_legacy}" = 1 ] && [ -f "${file}" ]; then
             printf '%s\n' "${STORE_HEADER}"
             return 0
         fi
@@ -951,7 +1008,8 @@ rotate_key() {
 }
 
 reset_store() {
-    local answer stamp f bak
+    local answer stamp f bak i
+    local -a files=() moved=()
     if [ "${1:-}" != "--yes" ]; then
         if [ ! -t 0 ]; then
             err "reset needs confirmation: run it in a terminal, or pass --yes."
@@ -967,15 +1025,28 @@ reset_store() {
     ensure_dirs || return 1
     acquire_lock || return 1
     stamp=$(date +%Y%m%d%H%M%S)
+    # Check every backup name before moving anything, and undo the moves if one
+    # fails, so the store is never left half reset.
     for f in "${CRED_FILE}" "${ENCRYPTED_KEY_FILE}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_BACKUP}"; do
         [ -f "${f}" ] || continue
         bak="${f}.${stamp}.bak"
         if [ -e "${bak}" ]; then
-            err "${bak} already exists; try again in a second."
+            err "${bak} already exists; nothing was changed. Try again in a second."
             return 1
         fi
-        mv "${f}" "${bak}" || return 1
-        info "Backed up ${f} to ${bak}"
+        files+=("${f}")
+    done
+    for f in ${files[@]+"${files[@]}"}; do
+        if ! mv "${f}" "${f}.${stamp}.bak"; then
+            err "Could not back up ${f}; restoring the files already moved."
+            for (( i = ${#moved[@]} - 1; i >= 0; i-- )); do
+                mv "${moved[i]}.${stamp}.bak" "${moved[i]}" ||
+                    err "Could not restore ${moved[i]} from ${moved[i]}.${stamp}.bak; move it back by hand."
+            done
+            return 1
+        fi
+        moved+=("${f}")
+        info "Backed up ${f} to ${f}.${stamp}.bak"
     done
     if [ -n "$(ls "${LEGACY_MASTER_KEY_FILE}".[0-9]*.bak "${LEGACY_SSH_BACKUP}".[0-9]*.bak 2>/dev/null || true)" ]; then
         warn "The backups of ${LEGACY_MASTER_KEY_FILE##*/} are UNENCRYPTED keys; delete them once you no longer need the old data."

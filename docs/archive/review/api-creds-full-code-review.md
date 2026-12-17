@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 6
+Review round: 7
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -79,6 +79,24 @@ A single agent reviewed the round-5 diff from all three angles. Functionality, s
 | ID | Sev | Finding | Action |
 |----|-----|---------|--------|
 | T-R6-1 | Minor | Two migration messages were untested: the "not a valid variable name" error and the `API_CREDS_DROP_INVALID_ENTRIES=1` drop warning. Reverting either to a raw name left the suite green. | Test: `v0_invalid_name_error_is_quoted`. Reverting either message turns it red. 60/60 pass. |
+
+### Round 7: second external review (commit e2c0e8d)
+The user pasted a follow-up external review. It accepted the earlier fixes and found the following.
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| X6 | Medium | Legacy migration accepted a missing credentials file as an empty store, then deleted the old plaintext key, the only key that could open a restored copy | Version 1.0 always creates the file, so only an empty (0-byte) file counts as an empty legacy store. A missing file stops the migration and keeps the old key. Tests: `v0_missing_credentials_refuses_migration`, `v0_empty_credentials_migrates`. |
+| X7 | Medium | `reset` checked each backup name just before moving that file, so a collision on a later file left the store half moved | All backup names are checked before anything moves. If a `mv` fails, the moves already made are undone in reverse order. Tests: `reset_backup_collision_changes_nothing`, `reset_failed_move_rolls_back` (a `mv` shim that fails on the key file). |
+| X8 | Medium | The 12-character minimum still accepted `password1234` | New and changed passphrases now need at least 15 characters (NIST SP 800-63B-4). They are also refused if they are: built only from common password words, a keyboard, alphabet or digit sequence, only digits, or made of fewer than 5 distinct characters. Existing passphrases still unlock. Tests: `short_passphrase_rejected`, `common_passphrases_rejected`, `existing_short_passphrase_still_unlocks`. The blocklist is a short built-in list of base words, not a breach corpus. |
+
+Mutation proof: each of these mutants turns its named test red, with no skip:
+- accept a missing legacy file;
+- drop the preflight;
+- drop the rollback;
+- set the minimum back to 12;
+- drop the blocklist, the sequence check or the distinct-character check.
+
+66/66 pass on macOS (bash 3.2 with LibreSSL, and Homebrew OpenSSL) and on Linux (Linuxbrew and system toolchains). shellcheck is clean.
 
 ### Final status
 Rounds 1–6 resolved every Critical, Major and Minor finding; the round-6 change was test-only and was mutation-proven by the orchestrator rather than by another review round. Accepted items: F4 (fd 9 collision), F5 (lock held during the prompt; stale encrypted temp files), T-R3-9 (no per-test timeout), T-R4-2 (unreachable `run` export-failure branch), F9 / S4 (plaintext names cache; v1 data has no integrity). The Linux `flock(1)` path and GNU `shred` were later verified on a Linux host (see the Environment Verification Report).

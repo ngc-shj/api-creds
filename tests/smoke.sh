@@ -9,7 +9,7 @@ set -uo pipefail
 SCRIPT=${API_CREDS_SCRIPT:-"$(cd "$(dirname "$0")/.." && pwd)/api-creds"}
 ROOT=$(mktemp -d)
 trap 'rm -rf "${ROOT}"' EXIT
-PW="correct horse"
+PW="correct horse battery"
 TAB_CHAR=$'\t'
 PASS=0
 FAIL=0
@@ -105,9 +105,9 @@ t_key_file_without_marker_rejected() {
 t_change_passphrase() {
     new_env
     seed secret
-    printf '%s\n%s\n%s\n' "${PW}" "new passphrase" "new passphrase" | ac change-passphrase >/dev/null 2>&1 || return 1
+    printf '%s\n%s\n%s\n' "${PW}" "new long passphrase" "new long passphrase" | ac change-passphrase >/dev/null 2>&1 || return 1
     ! printf '%s\n' "${PW}" | ac use FOO >/dev/null 2>&1 || return 1
-    [ "$(printf 'new passphrase\n' | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
+    [ "$(printf 'new long passphrase\n' | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
 }
 
 t_rotate_key_keeps_data() {
@@ -396,8 +396,31 @@ t_concurrent_adds_keep_both() {
 
 t_short_passphrase_rejected() {
     new_env
-    ! printf '%s\n%s\n' 'elevenchars' 'elevenchars' | ac list >/dev/null 2>&1 || return 1
-    printf '%s\n%s\n' 'twelve chars' 'twelve chars' | ac list >/dev/null 2>&1
+    ! printf '%s\n%s\n' 'fourteen chars' 'fourteen chars' | ac list >/dev/null 2>&1 || return 1
+    [ ! -e "${DATA}/.master.key.enc" ] || return 1
+    printf '%s\n%s\n' 'fifteen chars!!' 'fifteen chars!!' | ac list >/dev/null 2>&1
+}
+
+t_common_passphrases_rejected() {
+    new_env
+    local p err
+    for p in 'password12345678' 'Password1234567!' 'passwordpassword' 'qwertyuiop12345' \
+             'a12345678901234' '123456789012345' 'aaaaaaaaaaaaaaaaa' 'letmein-welcome!'; do
+        err=$(printf '%s\n%s\n' "${p}" "${p}" | ac list 2>&1 >/dev/null) && return 1
+        printf '%s' "${err}" | grep -q 'several unrelated words' || return 1
+        [ ! -e "${DATA}/.master.key.enc" ] || return 1
+    done
+    # Common words inside an otherwise unguessable phrase are fine
+    printf '%s\n%s\n' 'my admin login on mars' 'my admin login on mars' | ac list >/dev/null 2>&1
+}
+
+t_existing_short_passphrase_still_unlocks() {
+    new_env
+    # A store created while the minimum was 12 characters
+    sed 's/^readonly MIN_PASS_LEN=.*/readonly MIN_PASS_LEN=12/' "${SCRIPT}" > "${T}/old-api-creds"
+    printf '%s\n%s\n' 'twelve chars' 'twelve chars' | bash "${T}/old-api-creds" list >/dev/null 2>&1 || return 1
+    printf '%s\n' 'twelve chars' | ac add FOO bar >/dev/null 2>&1 || return 1
+    [ "$(printf '%s\n' 'twelve chars' | ac use FOO 2>/dev/null)" = "export FOO=bar" ]
 }
 
 t_completion_rejects_unsafe_program_name() {
@@ -458,9 +481,9 @@ t_hmac_selftest_failure_aborts_before_writing() {
 t_change_passphrase_bad_input_keeps_old() {
     new_env
     seed secret
-    ! printf '%s\n%s\n%s\n' "${PW}" "new passphrase" "different one" | ac change-passphrase >/dev/null 2>&1 || return 1
+    ! printf '%s\n%s\n%s\n' "${PW}" "new long passphrase" "different one" | ac change-passphrase >/dev/null 2>&1 || return 1
     ! printf '%s\n%s\n%s\n' "${PW}" "short" "short" | ac change-passphrase >/dev/null 2>&1 || return 1
-    ! printf '%s\n%s\n%s\n' "wrong pass" "new passphrase" "new passphrase" | ac change-passphrase >/dev/null 2>&1 || return 1
+    ! printf '%s\n%s\n%s\n' "wrong pass" "new long passphrase" "new long passphrase" | ac change-passphrase >/dev/null 2>&1 || return 1
     [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
 }
 
@@ -649,6 +672,50 @@ t_v0_invalid_name_error_is_quoted() {
     err=$(printf '%s\n%s\n' "${PW}" "${PW}" | API_CREDS_DROP_INVALID_ENTRIES=1 ac list 2>&1 >/dev/null) || return 1
     printf '%s' "${err}" | grep -q 'Dropping legacy entry' || return 1
     case ${err} in *$'\e'*) return 1 ;; esac
+}
+
+t_v0_missing_credentials_refuses_migration() {
+    new_env
+    make_v0_store $'FOO="v0"'
+    rm -f "${CONF}/credentials.enc"
+    ! printf '%s\n%s\n' "${PW}" "${PW}" | ac list >/dev/null 2>&1 || return 1
+    # The old key must survive: it is the only key for a restored backup
+    [ "$(cat "${DATA}/.master.key")" = "${V0_KEY}" ] && [ ! -e "${DATA}/.master.key.enc" ]
+}
+
+t_v0_empty_credentials_migrates() {
+    new_env
+    make_v0_store ''
+    : > "${CONF}/credentials.enc"
+    local out
+    out=$(printf '%s\n%s\n' "${PW}" "${PW}" | ac list 2>/dev/null) || return 1
+    printf '%s' "${out}" | grep -q 'No credentials registered' || return 1
+    [ ! -e "${DATA}/.master.key" ] && [ -e "${DATA}/.master.key.enc" ]
+}
+
+t_reset_backup_collision_changes_nothing() {
+    new_env
+    seed secret
+    local now i
+    now=$(date +%s)
+    # Occupy the key's backup name for every second the reset could run in
+    for i in 0 1 2 3 4 5; do
+        : > "${DATA}/.master.key.enc.$(date -r $((now + i)) +%Y%m%d%H%M%S 2>/dev/null || date -d "@$((now + i))" +%Y%m%d%H%M%S).bak"
+    done
+    ! ac reset --yes >/dev/null 2>&1 || return 1
+    ! ls "${CONF}"/*.bak >/dev/null 2>&1 || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
+}
+
+t_reset_failed_move_rolls_back() {
+    new_env
+    seed secret
+    mkdir -p "${T}/bin"
+    printf '#!/bin/sh\ncase $1 in *.master.key.enc) exit 1 ;; esac\nexec /bin/mv "$@"\n' > "${T}/bin/mv"
+    chmod +x "${T}/bin/mv"
+    ! PATH="${T}/bin:${PATH}" ac reset --yes >/dev/null 2>&1 || return 1
+    ! ls "${CONF}"/*.bak >/dev/null 2>&1 || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
 }
 
 t_completion_help_runs_nothing() {

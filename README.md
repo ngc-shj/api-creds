@@ -28,7 +28,7 @@ ln -s "$(pwd)/api-creds/api-creds" ~/.local/bin/api-creds
 api-creds completion
 ```
 
-The first command that needs the store asks you to create a passphrase (at least 12 characters).
+The first command that needs the store asks you to create a passphrase. It must be at least 15 characters. A common password, a keyboard or digit sequence, or a repeated character is refused, so `password12345678` or `qwertyuiop12345` will not do; a phrase of several unrelated words works well. These rules apply when you create or change a passphrase; one set under an earlier, shorter minimum still unlocks.
 
 ## Usage
 
@@ -86,6 +86,7 @@ api-creds debug
 
 # Start over with a new master key, e.g. after losing the passphrase.
 # Asks you to type RESET (or pass --yes); the old files are kept as *.bak.
+# If any file cannot be backed up, nothing is changed.
 api-creds reset
 ```
 
@@ -130,6 +131,7 @@ Version 1.0 kept the master key unencrypted in `.master.key`. On the next comman
 
 - The old format had no integrity check, so look over `api-creds list` after the upgrade.
 - An entry whose name is not a valid variable name (e.g. `my-key`) stops the upgrade. Rename or remove it with the previous version, or set `API_CREDS_DROP_INVALID_ENTRIES=1` to drop it.
+- If `credentials.enc` is missing (version 1.0 always created it), the upgrade stops and keeps the old key, so a restored copy can still be opened. Restore the file, or run `api-creds reset` to start over.
 - Backups made by the old `rotate-key` or `reset` (`.master.key.*.bak` and similar) are listed after the upgrade. Some of them are unencrypted keys that open old copies of your data; delete them when you no longer need them.
 
 ## File Locations
