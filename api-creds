@@ -73,6 +73,7 @@ CRED_FILE="${CONFIG_DIR}/credentials.enc"
 ENCRYPTED_KEY_FILE="${DATA_DIR}/.master.key.enc"
 # Holds a new wrapped key between the two renames of commit_store
 PENDING_KEY_FILE="${DATA_DIR}/.master.key.enc.new"
+RESET_JOURNAL="${DATA_DIR}/.reset-pending"
 NAMES_CACHE="${STATE_DIR}/names"  # credential names only, read by shell completion
 LOCK_FILE="${DATA_DIR}/.lock"
 LOG_FILE="${STATE_DIR}/api-creds.log"
@@ -182,7 +183,7 @@ ensure_dirs() {
     # Files restored from a backup or copied by hand may have lost their mode.
     local f
     for f in "${CRED_FILE}" "${ENCRYPTED_KEY_FILE}" "${PENDING_KEY_FILE}" "${NAMES_CACHE}" \
-        "${LOG_FILE}" "${LOCK_FILE}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_BACKUP}"; do
+        "${LOG_FILE}" "${LOCK_FILE}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_BACKUP}" "${RESET_JOURNAL}"; do
         if [ -L "${f}" ]; then
             err "${f} is a symbolic link; refusing to use it."
             return 1
@@ -316,60 +317,79 @@ get_passphrase() {
 }
 
 # weak_passphrase P: prints why P is too easy to guess; fails when it is not.
-# Applies only to new passphrases; existing ones still unlock.
+# Applies only to new passphrases; existing ones still unlock. Every count is
+# taken over UTF-8 characters, so the caller's locale does not change the result.
 weak_passphrase() {
-    local p=$1 chars seen="" c i distinct=0
-    # Characters, counted alike in every locale: bytes that start a character
+    local p=$1 chars reason
+    # Characters: bytes that start one
     chars=$(printf '%s' "${p}" | LC_ALL=C tr -d '\200-\277' | wc -c | tr -d ' ')
     if [ "${chars}" -lt ${MIN_PASS_LEN} ]; then
         echo "Passphrase must be at least ${MIN_PASS_LEN} characters."
         return 0
     fi
-    # Counted in bash: fold and sort collate multibyte characters as equal
-    for (( i = 0; i < ${#p}; i++ )); do
-        c=${p:i:1}
-        case ${seen} in
-            *"${c}"*) ;;
-            *) seen+=${c}; distinct=$((distinct + 1)) ;;
-        esac
-    done
-    if [ ${distinct} -lt 5 ]; then
+    ascii_view "${p}"
+    if [ "${ASCII_VIEW_DISTINCT}" -lt 5 ]; then
         echo "Passphrase is too repetitive."
         return 0
     fi
-    ascii_view "${p}"
-    # Plenty of other text (CJK, Cyrillic, ...) is beyond these ASCII rules
-    if [ "${ASCII_VIEW_OTHERS}" -ge 4 ]; then
+    # Non-ASCII text (CJK, Cyrillic, ...) that would pass on its own is beyond
+    # the ASCII rules; shorter non-ASCII padding does not excuse a weak rest.
+    if [ "${ASCII_VIEW_OTHERS_LEN}" -ge ${MIN_PASS_LEN} ] && [ "${ASCII_VIEW_OTHERS}" -ge 5 ]; then
         return 1
     fi
-    weak_ascii_passphrase "${ASCII_VIEW}"
+    if reason=$(weak_ascii_passphrase "${ASCII_VIEW}"); then
+        if [ "${ASCII_VIEW_OTHERS_LEN}" -gt 0 ]; then
+            reason="${reason%.} (the non-ASCII part is too short to stand on its own)."
+        fi
+        echo "${reason}"
+        return 0
+    fi
+    return 1
 }
 
-# ascii_view P: sets ASCII_VIEW to P with full-width forms (as typed through a
-# Japanese IME) folded to ASCII and other non-ASCII characters dropped, and
-# ASCII_VIEW_OTHERS to the number of distinct characters dropped.
+# ascii_view P: walks P as UTF-8 and sets
+#   ASCII_VIEW            P with full-width forms (as typed through a Japanese
+#                         IME) folded to ASCII and other non-ASCII dropped
+#   ASCII_VIEW_DISTINCT   distinct characters in P
+#   ASCII_VIEW_OTHERS     distinct characters dropped
+#   ASCII_VIEW_OTHERS_LEN characters dropped
 ascii_view() {
     local LC_ALL=C
-    local p=$1 i=0 b b2 b3 len ch code oct others=""
+    local p=$1 i=0 b b2 b3 len ch code oct seen="" others=""
     ASCII_VIEW=""
+    ASCII_VIEW_DISTINCT=0
     ASCII_VIEW_OTHERS=0
+    ASCII_VIEW_OTHERS_LEN=0
     while [ ${i} -lt ${#p} ]; do
         ch=${p:i:1}
         printf -v b '%d' "'${ch}"
-        if [ "${b}" -lt 0 ]; then b=$((b + 256)); fi
+        # A byte reads as signed (bash 3.2), unsigned (glibc) or 0xDF00+byte (musl)
+        b=$((b & 255))
         if [ "${b}" -lt 128 ]; then
+            len=1
+        elif [ "${b}" -ge 240 ]; then
+            len=4
+        elif [ "${b}" -ge 224 ]; then
+            len=3
+        else
+            len=2
+        fi
+        ch=${p:i:len}
+        i=$((i + len))
+        case ${seen} in
+            *"${ch}"*) ;;
+            *) seen+=${ch}; ASCII_VIEW_DISTINCT=$((ASCII_VIEW_DISTINCT + 1)) ;;
+        esac
+        if [ ${len} = 1 ]; then
             ASCII_VIEW+=${ch}
-            i=$((i + 1))
             continue
         fi
-        if [ "${b}" -ge 240 ]; then len=4; elif [ "${b}" -ge 224 ]; then len=3; else len=2; fi
-        ch=${p:i:len}
         code=0
         if [ "${b}" = 239 ] && [ ${len} = 3 ]; then
-            printf -v b2 '%d' "'${p:i+1:1}"
-            printf -v b3 '%d' "'${p:i+2:1}"
-            if [ "${b2}" -lt 0 ]; then b2=$((b2 + 256)); fi
-            if [ "${b3}" -lt 0 ]; then b3=$((b3 + 256)); fi
+            printf -v b2 '%d' "'${ch:1:1}"
+            printf -v b3 '%d' "'${ch:2:1}"
+            b2=$((b2 & 255))
+            b3=$((b3 & 255))
             # U+FF01..U+FF5E are the full-width forms of ASCII 0x21..0x7E
             if [ "${b2}" = 188 ] && [ "${b3}" -ge 129 ] && [ "${b3}" -le 191 ]; then
                 code=$((b3 - 96))
@@ -381,13 +401,13 @@ ascii_view() {
             printf -v oct '%03o' "${code}"
             printf -v ch '%b' "\\0${oct}"
             ASCII_VIEW+=${ch}
-        else
-            case ${others} in
-                *"${ch}"*) ;;
-                *) others+=${ch}; ASCII_VIEW_OTHERS=$((ASCII_VIEW_OTHERS + 1)) ;;
-            esac
+            continue
         fi
-        i=$((i + len))
+        ASCII_VIEW_OTHERS_LEN=$((ASCII_VIEW_OTHERS_LEN + 1))
+        case ${others} in
+            *"${ch}"*) ;;
+            *) others+=${ch}; ASCII_VIEW_OTHERS=$((ASCII_VIEW_OTHERS + 1)) ;;
+        esac
     done
 }
 
@@ -856,6 +876,7 @@ ensure_store() {
     [ -n "${MASTER_KEY}" ] && return 0
     ensure_dirs || return 1
     acquire_lock || return 1
+    finish_pending_reset || return 1
     if [ ! -f "${ENCRYPTED_KEY_FILE}" ] && [ -f "${PENDING_KEY_FILE}" ]; then
         if [ -s "${CRED_FILE}" ] && [ "$(head -c ${#CRED_MAGIC} "${CRED_FILE}")" = "${CRED_MAGIC}" ]; then
             # The first commit (setup or plaintext-key migration) was interrupted
@@ -1089,8 +1110,47 @@ set_signal_traps() {
     trap 'exit 143' TERM
 }
 
+# The files a reset moves to .<stamp>.bak, and those it deletes
+reset_moved_files() {
+    printf '%s\n' "${CRED_FILE}" "${ENCRYPTED_KEY_FILE}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_BACKUP}"
+}
+
+reset_remove_files() {
+    if [ -n "$(ls "${LEGACY_MASTER_KEY_FILE}".[0-9]*.bak "${LEGACY_SSH_BACKUP}".[0-9]*.bak 2>/dev/null || true)" ]; then
+        warn "The backups of ${LEGACY_MASTER_KEY_FILE##*/} are UNENCRYPTED keys; delete them once you no longer need the old data."
+    fi
+    secure_rm "${PENDING_KEY_FILE}" "${LEGACY_HASH_FILE}" "${LEGACY_SSH_SALT}" "${LEGACY_SSH_SIG}" \
+        "${LEGACY_SSH_CONFIG}" "${NAMES_CACHE}"
+    rm -f "${RESET_JOURNAL}"
+    flush
+}
+
+# A reset killed between its moves (SIGKILL, crash, power loss) left its journal
+# behind. The user confirmed the reset, so it is carried forward, not undone.
+finish_pending_reset() {
+    local stamp f
+    [ -f "${RESET_JOURNAL}" ] || return 0
+    stamp=$(head -n 1 "${RESET_JOURNAL}")
+    if [[ ! ${stamp} =~ ^[0-9]{14}$ ]]; then
+        err "${RESET_JOURNAL} is damaged. Check the files in ${DATA_DIR} and ${CONFIG_DIR}, then delete it."
+        return 1
+    fi
+    while IFS= read -r f; do
+        [ -f "${f}" ] || continue
+        if [ -e "${f}.${stamp}.bak" ]; then
+            err "Cannot finish an interrupted reset: ${f}.${stamp}.bak already exists."
+            return 1
+        fi
+        mv "${f}" "${f}.${stamp}.bak" || return 1
+        info "Backed up ${f} to ${f}.${stamp}.bak"
+    done < <(reset_moved_files)
+    reset_remove_files
+    log "INFO" "Interrupted reset completed"
+    info "Completed a reset that was interrupted. A new master key will be created."
+}
+
 reset_store() {
-    local answer stamp f bak i
+    local answer stamp f bak i tmp restored
     local -a files=() moved=()
     if [ "${1:-}" != "--yes" ]; then
         if [ ! -t 0 ]; then
@@ -1106,10 +1166,11 @@ reset_store() {
     fi
     ensure_dirs || return 1
     acquire_lock || return 1
+    finish_pending_reset || return 1
     stamp=$(date +%Y%m%d%H%M%S)
     # Check every backup name before moving anything, and undo the moves if one
     # fails, so the store is never left half reset.
-    for f in "${CRED_FILE}" "${ENCRYPTED_KEY_FILE}" "${LEGACY_MASTER_KEY_FILE}" "${LEGACY_SSH_BACKUP}"; do
+    while IFS= read -r f; do
         [ -f "${f}" ] || continue
         bak="${f}.${stamp}.bak"
         if [ -e "${bak}" ]; then
@@ -1117,16 +1178,30 @@ reset_store() {
             return 1
         fi
         files+=("${f}")
-    done
+    done < <(reset_moved_files)
+    # The journal makes the next run finish a reset killed between two moves
+    new_temp "${RESET_JOURNAL}" || return 1
+    tmp=${NEW_TEMP}
+    printf '%s\n' "${stamp}" > "${tmp}" || return 1
+    flush
+    mv -f "${tmp}" "${RESET_JOURNAL}" || return 1
+    flush
     # Ctrl-C between two moves would leave the store half reset; it is ignored
     trap '' HUP INT TERM
     for f in ${files[@]+"${files[@]}"}; do
         if ! mv "${f}" "${f}.${stamp}.bak"; then
             err "Could not back up ${f}; restoring the files already moved."
+            restored=1
             for (( i = ${#moved[@]} - 1; i >= 0; i-- )); do
-                mv "${moved[i]}.${stamp}.bak" "${moved[i]}" ||
-                    err "Could not restore ${moved[i]} from ${moved[i]}.${stamp}.bak; move it back by hand."
+                if ! mv "${moved[i]}.${stamp}.bak" "${moved[i]}"; then
+                    restored=0
+                    err "Could not restore ${moved[i]}; the next run will finish the reset instead."
+                fi
             done
+            # A partial rollback keeps the journal, so the store ends up fully reset
+            if [ ${restored} = 1 ]; then
+                rm -f "${RESET_JOURNAL}"
+            fi
             set_signal_traps
             return 1
         fi
@@ -1136,11 +1211,7 @@ reset_store() {
     for f in ${moved[@]+"${moved[@]}"}; do
         info "Backed up ${f} to ${f}.${stamp}.bak"
     done
-    if [ -n "$(ls "${LEGACY_MASTER_KEY_FILE}".[0-9]*.bak "${LEGACY_SSH_BACKUP}".[0-9]*.bak 2>/dev/null || true)" ]; then
-        warn "The backups of ${LEGACY_MASTER_KEY_FILE##*/} are UNENCRYPTED keys; delete them once you no longer need the old data."
-    fi
-    secure_rm "${PENDING_KEY_FILE}" "${LEGACY_HASH_FILE}" "${LEGACY_SSH_SALT}" "${LEGACY_SSH_SIG}" \
-        "${LEGACY_SSH_CONFIG}" "${NAMES_CACHE}"
+    reset_remove_files
     log "INFO" "Store reset"
     info "Reset complete. The next command will create a new master key."
 }

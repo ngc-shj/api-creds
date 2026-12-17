@@ -403,12 +403,16 @@ t_short_passphrase_rejected() {
 
 t_common_passphrases_rejected() {
     new_env
-    local reason p err
-    # Each line: the reason that must be given, a tab, the passphrase
+    local reason p err loc utf8
+    utf8=$(locale -a 2>/dev/null | grep -i -m 1 -E '^(C|en_US)\.utf-?8$')
+    # Each line: the reason that must be given, a tab, the passphrase.
+    # Judged in the C locale and, when there is one, a UTF-8 locale.
     while IFS=$'\t' read -r reason p; do
-        err=$(printf '%s\n%s\n' "${p}" "${p}" | ac list 2>&1 >/dev/null) && return 1
-        printf '%s' "${err}" | grep -q "${reason}" || { echo "  ${p}: ${err}" >&2; return 1; }
-        [ ! -e "${DATA}/.master.key.enc" ] || return 1
+        for loc in C ${utf8}; do
+            err=$(printf '%s\n%s\n' "${p}" "${p}" | LC_ALL=${loc} ac list 2>&1 >/dev/null) && return 1
+            printf '%s' "${err}" | grep -q "${reason}" || { echo "  ${loc} ${p}: ${err}" >&2; return 1; }
+            [ ! -e "${DATA}/.master.key.enc" ] || return 1
+        done
     done <<'CASES'
 common password	password12345678
 common password	Password1234567!
@@ -417,6 +421,8 @@ common password	letmein-welcome!
 common password	P@ssw0rd123456!
 common password	password12345678ü
 common password	ｐａｓｓｗｏｒｄ１２３４５６７
+common password	P@ssw0rd123456!éüßñ
+common password	P@ssw0rd123456!éüßñçå
 sequence	qwertyuiop12345
 sequence	a12345678901234
 sequence	1qaz2wsx3edc4rfv
@@ -425,6 +431,7 @@ sequence	qwerty·uiop·asdf
 only digits	839201746583920
 only digits	１２３４５６７８９０１２３４５
 too repetitive	aaaaaaaaaaaaaaaaa
+too repetitive	ａｂｃａｂｃａｂｃａｂｃａｂｃ
 no letters or digits	~!@#$%^&*()_+-=
 CASES
     # Five CJK characters are 15 bytes; length counts characters in any locale
@@ -760,6 +767,23 @@ t_reset_ignores_signals_between_moves() {
         PATH="${T}/bin:${PATH}" ac reset --yes >/dev/null 2>&1
         [ ! -e "${CONF}/credentials.enc" ] && [ ! -e "${DATA}/.master.key.enc" ] || return 1
     done
+}
+
+t_reset_killed_between_moves_finishes_next_run() {
+    new_env
+    seed secret
+    mkdir -p "${T}/bin"
+    # SIGKILL cannot be ignored: the process dies after the first move
+    printf '#!/bin/sh\n/bin/mv "$@" || exit 1\ncase $1 in *credentials.enc) kill -KILL $PPID ;; esac\n' > "${T}/bin/mv"
+    chmod +x "${T}/bin/mv"
+    PATH="${T}/bin:${PATH}" ac reset --yes >/dev/null 2>&1 && return 1
+    [ -f "${DATA}/.reset-pending" ] && [ -f "${DATA}/.master.key.enc" ] || return 1
+    local out
+    out=$(printf '%s\n%s\n' "${PW}" "${PW}" | ac list 2>&1) || return 1
+    printf '%s' "${out}" | grep -q 'Completed a reset that was interrupted' || return 1
+    printf '%s' "${out}" | grep -q 'No credentials registered' || return 1
+    [ ! -e "${DATA}/.reset-pending" ] || return 1
+    ls "${CONF}"/credentials.enc.*.bak "${DATA}"/.master.key.enc.*.bak >/dev/null 2>&1
 }
 
 t_completion_help_runs_nothing() {

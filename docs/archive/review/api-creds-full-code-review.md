@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 9
+Review round: 10
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -136,6 +136,28 @@ Mutation proof: each of these mutants turns its named test red:
 - counting length with `${#p}`.
 
 A special case for the ideographic space made no observable difference and was removed. 68/68 pass on macOS (both toolchains) and on Linux (both toolchains). shellcheck is clean.
+
+### Round 10 findings (commit 27c0c1f) and third external review
+The round-10 agent reported the following, as did a third external review pasted by the user.
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| R10-M1 | Major | On musl (Alpine), `printf '%d' "'<byte>"` yields 0xDF00+byte, so `ascii_view` misread every lead byte and the full-width and ASCII rules were switched off | Byte values are masked with `& 255`. The suite passes on Alpine bash 5.2 (Docker), with zsh and UTF-8-locale cases skipped there. |
+| R10-m1 | Minor | The rejected cases ran only in the ambient locale, so removing `local LC_ALL=C` survived under `LC_ALL=C` | Each case is judged under C and under a UTF-8 locale. |
+| X9 | Medium | `reset` killed by SIGKILL, a crash or power loss between moves left `credentials.enc` moved and the key in place, with no recovery. The README promised recovery. | Before moving anything, `reset` writes a journal (`.reset-pending`, holding the backup stamp, fsynced). The next store command, or the next reset, finishes the interrupted reset; the user had confirmed it, so it is not undone. A rollback that fails partway keeps the journal, so the store still ends up fully reset. Test: `reset_killed_between_moves_finishes_next_run` (an `mv` shim sends SIGKILL to its parent). |
+| X10 | Medium | The distinct-character count depended on the locale: `ａｂｃａｂｃ…` was accepted under C and refused under UTF-8 | `ascii_view` counts distinct characters as UTF-8 sequences. The probe set now gives identical results under C and ja_JP.UTF-8. |
+| X11 | Low | Four distinct non-ASCII characters skipped every ASCII rule (`P@ssw0rd123456!éüßñ`). `starwars12345678` was accepted. | The ASCII rules are skipped only when the non-ASCII part could stand alone: at least 15 characters, 5 of them distinct. Otherwise the ASCII part is judged, and the message says why the non-ASCII text did not count. Replacing the short word list with a versioned breach-corpus blocklist was left to the user, because it adds a bundled third-party data file. |
+
+Mutation proof: each of these mutants turns its named test red:
+- no journal;
+- no recovery at startup;
+- a rollback that keeps the journal;
+- no byte mask;
+- no `local LC_ALL=C`;
+- byte-counted distinct characters;
+- the others-length condition removed.
+
+69/69 pass on macOS (both toolchains) and on Linux (both toolchains). On Alpine/musl, 67 pass and 2 are skipped. shellcheck is clean.
 
 ### Final status
 Rounds 1–6 resolved every Critical, Major and Minor finding; the round-6 change was test-only and was mutation-proven by the orchestrator rather than by another review round. Accepted items: F4 (fd 9 collision), F5 (lock held during the prompt; stale encrypted temp files), T-R3-9 (no per-test timeout), T-R4-2 (unreachable `run` export-failure branch), F9 / S4 (plaintext names cache; v1 data has no integrity). The Linux `flock(1)` path and GNU `shred` were later verified on a Linux host (see the Environment Verification Report).
