@@ -429,6 +429,10 @@ common password	starwars12345678
 common password	StarWars-2024-2025!
 common password	l3tm3in-l3tm3in!!
 common password	p4ssw0rdp4ssw0rd
+common password	trustno1trustno1
+common password	trustno1-trustno1
+common password	administrator123456
+common password	loginloginlogin1
 common password	P@ssw0rd123456!
 common password	password12345678ü
 common password	ｐａｓｓｗｏｒｄ１２３４５６７

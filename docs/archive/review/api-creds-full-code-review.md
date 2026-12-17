@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 11
+Review round: 12
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -159,7 +159,7 @@ Mutation proof: each of these mutants turns its named test red:
 
 69/69 pass on macOS (both toolchains) and on Linux (both toolchains). On Alpine/musl, 67 pass and 2 are skipped. shellcheck is clean.
 
-### Round 11: bundled common-password list (commit ab26078)
+### Round 11: bundled common-password list (commit b170faf)
 The user chose to bundle a common-password list, on the conditions set by the third external reviewer.
 
 | ID | Condition | Action |
@@ -171,7 +171,19 @@ The user chose to bundle a common-password list, on the conditions set by the th
 | X11e | Symlink resolution without `readlink -f` | `script_dir` follows `BASH_SOURCE[0]` with `readlink` and `cd -P`, one link at a time, up to 40 hops. Test `symlinked_install_finds_list` covers absolute, relative and chained links, paths with spaces, and `bash api-creds` and `source api-creds` found through PATH. Test `sourced_symlink_in_zsh_finds_list` covers zsh. |
 | R11-1 (found while testing X11e) | `bash api-creds` found through PATH was treated as sourced, because `$0` was the bare name and `BASH_SOURCE[0]` was the full path. The command ran twice, and the second run hit a top-level `return`. | Sourcing is detected with `(return 0 2>/dev/null)`. |
 
-Not covered by the base-word rule: a common entry that ends in digits (`trustno1`) when it is repeated. Four of the old built-in words (`passwrd`, `administrator`, `trustno`, `login`) are not in the list.
+### Round 12: fourth external review (commit b170faf)
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| X12 | Medium | A repeated list entry that holds digits was accepted (`trustno1trustno1`), because repetition was reduced only after digits were dropped. Four words of the old built-in list are not in SecLists, so `administrator123456` and `loginloginlogin1` became accepted (a regression). | A third candidate keeps letters and digits and is reduced by repetition (`trustno1-trustno1` gives `trustno1`); `shortest_unit` does the reduction for every form. `EXTRA_COMMON_PASSWORDS` (`administrator login passwrd trustno`) is checked against the candidates in bash, in addition to whichever list is used. It is not a fallback. The four passphrases are added to `common_passphrases_rejected`. |
+| X13 | Low | Round 11 was recorded with the wrong commit id | Corrected to `b170faf`. |
+
+Mutation proof: each of these mutants turns `common_passphrases_rejected` red:
+- no letters-and-digits candidate;
+- the extra words not checked;
+- no repetition reduction.
+
+`shortest_unit` compares the string with itself shifted by each candidate period, so the cost stays linear per divisor; a 4,000-character passphrase still finishes in about 5 s on bash 3.2, including key setup. 76/76 pass on macOS and Linux (both toolchains each); on Alpine 73 pass and 3 are skipped. shellcheck is clean.
 
 Mutation proof: each of these mutants turns its named test red:
 - blocklist hit ignored;

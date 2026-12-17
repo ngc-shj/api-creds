@@ -98,6 +98,8 @@ readonly MIN_PASS_LEN=15
 # which is used as is.
 readonly PASSWORD_LIST_REL="data/seclists-10k-most-common.txt"
 readonly PASSWORD_LIST_SHA256="68782d6a4a19a4768d5f15dd66bd534e7a33055cc755411e33f16d18c50fdcce"
+# Checked as well as the list, whichever list is used: common bases it lacks
+readonly EXTRA_COMMON_PASSWORDS="administrator login passwrd trustno"
 readonly PASS_SEQUENCES="abcdefghijklmnopqrstuvwxyz zyxwvutsrqponmlkjihgfedcba qwertyuiopasdfghjklzxcvbnm
 qazwsxedcrfvtgbyhnujmikolp 1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p 01234567890123456789 98765432109876543210"
 readonly KEY_MAGIC="ACK2"
@@ -411,7 +413,7 @@ ascii_view() {
 }
 
 weak_ascii_passphrase() {
-    local p=$1 lower core letters digits candidates rc=0
+    local p=$1 lower core letters digits candidates word rc=0
     if [[ ${p} =~ ^[0-9]+$ ]]; then
         echo "Passphrase is only digits."
         return 0
@@ -430,6 +432,11 @@ weak_ascii_passphrase() {
         return 0
     fi
     candidates=$(common_password_candidates "${lower}")
+    for word in ${EXTRA_COMMON_PASSWORDS}; do
+        case ${TAB}${candidates//$'\n'/${TAB}}${TAB} in
+            *"${TAB}${word}${TAB}"*) echo "Passphrase is a common password."; return 0 ;;
+        esac
+    done
     # Patterns on stdin: the passphrase never reaches grep's command line
     printf '%s\n' "${candidates}" | LC_ALL=C grep -Fqix -f - "${PASSWORD_LIST}" || rc=$?
     case ${rc} in
@@ -441,15 +448,19 @@ weak_ascii_passphrase() {
 }
 
 # common_password_candidates S: prints, one per line, the forms of lowercase S
-# that are compared with whole entries of the common-password list: S itself and
-# its base word. The base drops digits, punctuation and spaces after undoing
-# leetspeak (@ and $ anywhere, digits between letters, with 1 read as i and as l),
-# and a base made of one word repeated is reduced to that word. So
-# "p@ssw0rd123456!" and "passwordpassword" give "password", while a phrase that
-# merely contains a common word gives a base that is not on the list.
+# that are compared with whole entries of the common-password list:
+#   S itself;
+#   its letters and digits, so "trustno1-trustno1" gives "trustno1trustno1";
+#   its base word: leetspeak undone (@ and $ anywhere, digits between letters,
+#   with 1 read as i and as l), then digits, punctuation and spaces dropped.
+# A form made of one word repeated is reduced to that word, so "trustno1-trustno1"
+# also gives "trustno1", and "p4ssw0rdp4ssw0rd" gives "password". A phrase that
+# merely contains a common word gives forms that are not on the list.
 common_password_candidates() {
-    local s=$1 i=0 ch run base_i="" base_l="" base n unit rep
+    local s=$1 i=0 ch run base_i="" base_l="" base
     printf '%s\n' "${s}"
+    run=${s//[!a-z0-9]/}
+    [ -z "${run}" ] || shortest_unit "${run}"
     s=${s//@/a}
     s=${s//\$/s}
     while [ ${i} -lt ${#s} ]; do
@@ -475,19 +486,21 @@ common_password_candidates() {
     done
     [ "${base_l}" != "${base_i}" ] || base_l=""
     for base in "${base_i}" "${base_l}"; do
-        [ -n "${base}" ] || continue
-        for ((n = 1; n <= ${#base} / 2; n++)); do
-            [ $((${#base} % n)) = 0 ] || continue
-            unit=${base:0:n}
-            rep=${unit}
-            while [ ${#rep} -lt ${#base} ]; do rep+=${unit}; done
-            if [ "${rep}" = "${base}" ]; then
-                base=${unit}
-                break
-            fi
-        done
-        printf '%s\n' "${base}"
+        [ -z "${base}" ] || shortest_unit "${base}"
     done
+}
+
+# shortest_unit S: prints the shortest U such that S is U repeated
+shortest_unit() {
+    local s=$1 n
+    for ((n = 1; n <= ${#s} / 2; n++)); do
+        # S has period n when shifting it by n leaves it unchanged
+        if [ $((${#s} % n)) = 0 ] && [ "${s:n}" = "${s:0:${#s}-n}" ]; then
+            printf '%s\n' "${s:0:n}"
+            return
+        fi
+    done
+    printf '%s\n' "${s}"
 }
 
 # is_sequence S: S is empty or a run of a keyboard, alphabet or digit sequence

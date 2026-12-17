@@ -29,7 +29,7 @@ api-creds completion
 ```
 
 The first command that needs the store asks you to create a passphrase. It must be at least 15 characters. The following are refused:
-- a common password: one of the 10,000 in the bundled list, compared with the whole passphrase and with its base word (digits, punctuation and spaces dropped, leetspeak such as `@`, `$` or `0` undone, a repeated word counted once);
+- a common password: one of the 10,000 in the bundled list (plus a few words it lacks, such as `administrator`), compared with the whole passphrase, with its letters and digits (`trustno1-trustno1`), and with its base word (digits, punctuation and spaces dropped, leetspeak such as `@`, `$` or `0` undone); a repeated word counts once;
 - a keyboard, alphabet or digit sequence;
 - digits only, or no letters or digits at all;
 - fewer than 5 different characters.
