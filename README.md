@@ -28,7 +28,13 @@ ln -s "$(pwd)/api-creds/api-creds" ~/.local/bin/api-creds
 api-creds completion
 ```
 
-The first command that needs the store asks you to create a passphrase. It must be at least 15 characters. A common password, a keyboard or digit sequence, or a repeated character is refused, so `password12345678` or `qwertyuiop12345` will not do; a phrase of several unrelated words works well. These rules apply when you create or change a passphrase; one set under an earlier, shorter minimum still unlocks.
+The first command that needs the store asks you to create a passphrase. It must be at least 15 characters. The following are refused:
+- a common password, also when written with `@`, `$` or `0` for letters;
+- a keyboard, alphabet or digit sequence;
+- digits only, or no letters or digits at all;
+- fewer than 5 different characters.
+
+So `password12345678`, `P@ssw0rd123456!` and `qwertyuiop12345` will not do. A phrase of several unrelated words works well, in any language. These rules apply when you create or change a passphrase; one set under an earlier, shorter minimum still unlocks.
 
 ## Usage
 
@@ -86,7 +92,7 @@ api-creds debug
 
 # Start over with a new master key, e.g. after losing the passphrase.
 # Asks you to type RESET (or pass --yes); the old files are kept as *.bak.
-# If any file cannot be backed up, nothing is changed.
+# If any file cannot be backed up, nothing is changed; Ctrl-C is held off while files move.
 api-creds reset
 ```
 

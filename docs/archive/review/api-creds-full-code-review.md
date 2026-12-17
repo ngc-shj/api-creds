@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 7
+Review round: 8
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -97,6 +97,21 @@ Mutation proof: each of these mutants turns its named test red, with no skip:
 - drop the blocklist, the sequence check or the distinct-character check.
 
 66/66 pass on macOS (bash 3.2 with LibreSSL, and Homebrew OpenSSL) and on Linux (Linuxbrew and system toolchains). shellcheck is clean.
+
+### Round 8 findings (commit fc79e32)
+One agent reviewed round 7 from all three angles. X6 and the reset rollback were confirmed correct under bash 3.2 `set -u`. It also confirmed that the passphrase never reaches argv or a temp file.
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| R8-M1 | Major | `fold \| sort -u` collates multibyte characters as equal, so every CJK or emoji passphrase was refused as "too repetitive" | Distinct characters are counted in bash. Test: `strong_passphrases_accepted`, which runs under a UTF-8 locale and skips if there is none. |
+| R8-m1 | Minor | Only ASCII letters were judged, so some strong passphrases were refused: Cyrillic plus `admin`, and digit groups followed by `xyz` | The blocklist rejects only when nothing but digits and punctuation remains, so non-ASCII text survives. The sequence check applies to the whole ASCII core, and to its letters and digits taken together. |
+| R8-m2 | Minor | `P@ssw0rd123456!`, symbol-only input and `1qaz2wsx...` were accepted | The blocklist also runs on an @/$/0 → a/s/o mapped copy. A passphrase with no letters or digits is refused, and the keyboard-column sequences were added. |
+| R8-m3 | Minor | The digits-only rule had no test that only it caught | `839201746583920` was added to `common_passphrases_rejected`. |
+| R8-m4 | Minor | A Ctrl-C between two moves left `reset` half done | HUP, INT and TERM are ignored while files move. Test: `reset_ignores_interrupt_between_moves` (an `mv` shim interrupts its parent). |
+
+Mutation proof: removing the signal guard, the digits-only rule, or the leet pass turns the named test red, and so does going back to `fold \| sort` counting. The symbol-only rule is also covered by the sequence check, which is accepted as defence in depth. A letters/digits contiguity condition made no observable difference, so it was removed. 68/68 pass.
+
+Known limits: the blocklist is a short built-in list, not a breach corpus. Under the C locale, length is counted in bytes, so 5 CJK characters reach the 15 minimum.
 
 ### Final status
 Rounds 1–6 resolved every Critical, Major and Minor finding; the round-6 change was test-only and was mutation-proven by the orchestrator rather than by another review round. Accepted items: F4 (fd 9 collision), F5 (lock held during the prompt; stale encrypted temp files), T-R3-9 (no per-test timeout), T-R4-2 (unreachable `run` export-failure branch), F9 / S4 (plaintext names cache; v1 data has no integrity). The Linux `flock(1)` path and GNU `shred` were later verified on a Linux host (see the Environment Verification Report).

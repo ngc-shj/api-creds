@@ -405,13 +405,25 @@ t_common_passphrases_rejected() {
     new_env
     local p err
     for p in 'password12345678' 'Password1234567!' 'passwordpassword' 'qwertyuiop12345' \
-             'a12345678901234' '123456789012345' 'aaaaaaaaaaaaaaaaa' 'letmein-welcome!'; do
+             'a12345678901234' '839201746583920' 'aaaaaaaaaaaaaaaaa' 'letmein-welcome!' \
+             'P@ssw0rd123456!' '1qaz2wsx3edc4rfv' '~!@#$%^&*()_+-='; do
         err=$(printf '%s\n%s\n' "${p}" "${p}" | ac list 2>&1 >/dev/null) && return 1
         printf '%s' "${err}" | grep -q 'several unrelated words' || return 1
         [ ! -e "${DATA}/.master.key.enc" ] || return 1
     done
     # Common words inside an otherwise unguessable phrase are fine
     printf '%s\n%s\n' 'my admin login on mars' 'my admin login on mars' | ac list >/dev/null 2>&1
+}
+
+t_strong_passphrases_accepted() {
+    local p utf8
+    utf8=$(locale -a 2>/dev/null | grep -i -m 1 -E '^(C|en_US)\.utf-?8$')
+    [ -n "${utf8}" ] || return 77
+    for p in '9471-2285-6630-xyz' '日本語のとても長いパスフレーズです' 'Мой секретный пароль admin'; do
+        new_env
+        printf '%s\n%s\n' "${p}" "${p}" | LC_ALL=${utf8} ac list >/dev/null 2>&1 || return 1
+        [ -e "${DATA}/.master.key.enc" ] || return 1
+    done
 }
 
 t_existing_short_passphrase_still_unlocks() {
@@ -716,6 +728,17 @@ t_reset_failed_move_rolls_back() {
     ! PATH="${T}/bin:${PATH}" ac reset --yes >/dev/null 2>&1 || return 1
     ! ls "${CONF}"/*.bak >/dev/null 2>&1 || return 1
     [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
+}
+
+t_reset_ignores_interrupt_between_moves() {
+    new_env
+    seed secret
+    mkdir -p "${T}/bin"
+    # Ctrl-C arrives right after the credentials file is moved
+    printf '#!/bin/sh\n/bin/mv "$@" || exit 1\ncase $1 in *credentials.enc) kill -INT $PPID ;; esac\n' > "${T}/bin/mv"
+    chmod +x "${T}/bin/mv"
+    PATH="${T}/bin:${PATH}" ac reset --yes >/dev/null 2>&1
+    [ ! -e "${CONF}/credentials.enc" ] && [ ! -e "${DATA}/.master.key.enc" ]
 }
 
 t_completion_help_runs_nothing() {

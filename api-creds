@@ -92,13 +92,15 @@ readonly DATA_ITER=10000    # the data key is 256 random bits; iterations add no
 readonly LEGACY_ITER=10000
 readonly MIN_PASS_LEN=15
 # Base words that head password-cracking dictionaries (NIST SP 800-63B asks for
-# a blocklist of common passwords). Matched after lower-casing and dropping
-# everything but letters, so "Password1234!" and "passwordpassword" are caught.
+# a blocklist of common passwords). A passphrase is refused when nothing but
+# digits and punctuation is left once they are removed, also after undoing the
+# usual @/$/0 substitutions, so "P@ssw0rd123456!" and "passwordpassword" are
+# caught while "my admin login on mars" is not.
 readonly COMMON_PASS_WORDS="password passwort passwrd qwerty qwertz azerty letmein welcome admin
 administrator iloveyou monkey dragon master sunshine princess football baseball superman batman
 trustno shadow login secret changeme default guest hello"
 readonly PASS_SEQUENCES="abcdefghijklmnopqrstuvwxyz zyxwvutsrqponmlkjihgfedcba qwertyuiopasdfghjklzxcvbnm
-01234567890123456789 98765432109876543210"
+qazwsxedcrfvtgbyhnujmikolp 1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p 01234567890123456789 98765432109876543210"
 readonly KEY_MAGIC="ACK2"
 readonly CRED_MAGIC="ACv2:"
 readonly MK_MARKER="api-creds-mk-v2"
@@ -316,13 +318,20 @@ get_passphrase() {
 # weak_passphrase P: prints why P is too easy to guess; fails when it is not.
 # Applies only to new passphrases; existing ones still unlock.
 weak_passphrase() {
-    local p=$1 letters digits rest word seq part distinct
+    local p=$1 lower core seen="" c i distinct=0 letters digits seq word rest variant
     if [ ${#p} -lt ${MIN_PASS_LEN} ]; then
         echo "Passphrase must be at least ${MIN_PASS_LEN} characters."
         return 0
     fi
-    distinct=$(printf '%s' "${p}" | fold -w 1 | sort -u | wc -l | tr -d ' ')
-    if [ "${distinct}" -lt 5 ]; then
+    # Counted in bash: fold and sort collate multibyte characters as equal
+    for (( i = 0; i < ${#p}; i++ )); do
+        c=${p:i:1}
+        case ${seen} in
+            *"${c}"*) ;;
+            *) seen+=${c}; distinct=$((distinct + 1)) ;;
+        esac
+    done
+    if [ ${distinct} -lt 5 ]; then
         echo "Passphrase is too repetitive."
         return 0
     fi
@@ -330,34 +339,46 @@ weak_passphrase() {
         echo "Passphrase is only digits."
         return 0
     fi
-    letters=$(printf '%s' "${p}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd '[:lower:]')
-    digits=$(printf '%s' "${p}" | LC_ALL=C tr -cd '0-9')
-    # Mostly a run of digits: judge the digits, not the stray letters
-    if [ ${#letters} -lt 3 ] && [ ${#digits} -ge 8 ]; then
-        part=${digits}
-    else
-        part=${letters}
-    fi
-    [ -n "${part}" ] || return 1
-    if [ ${#part} -ge 3 ]; then
-        for seq in ${PASS_SEQUENCES}; do
-            case ${seq} in
-                *"${part}"*)
-                    echo "Passphrase is a keyboard, alphabet or digit sequence."
-                    return 0
-                    ;;
-            esac
-        done
-    fi
-    [ -n "${letters}" ] || return 1
-    rest=${letters}
-    for word in ${COMMON_PASS_WORDS}; do
-        rest=${rest//${word}/}
-    done
-    if [ -z "${rest}" ]; then
-        echo "Passphrase is built from a common password."
+    lower=$(printf '%s' "${p}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    # Non-ASCII bytes survive this, so such passphrases are not judged as ASCII
+    core=$(printf '%s' "${lower}" | LC_ALL=C tr -d '[:punct:][:space:]')
+    if [ -z "${core}" ]; then
+        echo "Passphrase has no letters or digits."
         return 0
     fi
+    if [ -z "$(printf '%s' "${core}" | LC_ALL=C tr -d '[:lower:][:digit:]')" ]; then
+        # Judged as a whole and as its letters and digits apart ("qwerty12345")
+        letters=$(printf '%s' "${core}" | LC_ALL=C tr -cd '[:lower:]')
+        digits=$(printf '%s' "${core}" | LC_ALL=C tr -cd '[:digit:]')
+        if is_sequence "${core}" || { is_sequence "${letters}" && is_sequence "${digits}"; }; then
+            echo "Passphrase is a keyboard, alphabet or digit sequence."
+            return 0
+        fi
+    fi
+    # shellcheck disable=SC2016  # the literal characters @, $ and 0 are mapped
+    for variant in "${lower}" "$(printf '%s' "${lower}" | LC_ALL=C tr '@$0' 'aso')"; do
+        rest=${variant}
+        for word in ${COMMON_PASS_WORDS}; do
+            rest=${rest//${word}/}
+        done
+        if [ "${rest}" != "${variant}" ] &&
+            [ -z "$(printf '%s' "${rest}" | LC_ALL=C tr -d '[:digit:][:punct:][:space:]')" ]; then
+            echo "Passphrase is built from a common password."
+            return 0
+        fi
+    done
+    return 1
+}
+
+# is_sequence S: S is empty or a run of a keyboard, alphabet or digit sequence
+is_sequence() {
+    local seq
+    [ -n "$1" ] || return 0
+    for seq in ${PASS_SEQUENCES}; do
+        case ${seq} in
+            *"$1"*) return 0 ;;
+        esac
+    done
     return 1
 }
 
@@ -1036,6 +1057,8 @@ reset_store() {
         fi
         files+=("${f}")
     done
+    # Ctrl-C between two moves would leave the store half reset
+    trap '' HUP INT TERM
     for f in ${files[@]+"${files[@]}"}; do
         if ! mv "${f}" "${f}.${stamp}.bak"; then
             err "Could not back up ${f}; restoring the files already moved."
@@ -1046,6 +1069,11 @@ reset_store() {
             return 1
         fi
         moved+=("${f}")
+    done
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    for f in ${moved[@]+"${moved[@]}"}; do
         info "Backed up ${f} to ${f}.${stamp}.bak"
     done
     if [ -n "$(ls "${LEGACY_MASTER_KEY_FILE}".[0-9]*.bak "${LEGACY_SSH_BACKUP}".[0-9]*.bak 2>/dev/null || true)" ]; then
