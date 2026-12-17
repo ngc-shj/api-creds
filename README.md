@@ -29,12 +29,16 @@ api-creds completion
 ```
 
 The first command that needs the store asks you to create a passphrase. It must be at least 15 characters. The following are refused:
-- a common password, also when written with `@`, `$` or `0` for letters;
+- a common password: one of the 10,000 in the bundled list, compared with the whole passphrase and with its base word (digits, punctuation and spaces dropped, leetspeak such as `@`, `$` or `0` undone, a repeated word counted once);
 - a keyboard, alphabet or digit sequence;
 - digits only, or no letters or digits at all;
 - fewer than 5 different characters.
 
-So `password12345678`, `P@ssw0rd123456!` and `qwertyuiop12345` will not do. Full-width letters and digits count as their ASCII forms. Other non-ASCII text (Japanese, Cyrillic, emoji, ...) is accepted on its own when it has at least 15 characters with 5 different ones; shorter non-ASCII text does not excuse a weak ASCII part, so `P@ssw0rd123456!éüßñ` is refused. The result does not depend on your locale. The common-password check is a short built-in list of base words, not a full breach corpus. A phrase of several unrelated words works well, in any language. These rules apply when you create or change a passphrase; one set under an earlier, shorter minimum still unlocks.
+So `password12345678`, `starwars12345678`, `P@ssw0rd123456!` and `qwertyuiop12345` will not do, while `my starwars defense plan` is fine: a phrase that only contains a common word is not refused. Full-width letters and digits count as their ASCII forms. Other non-ASCII text (Japanese, Cyrillic, emoji, ...) is accepted on its own when it has at least 15 characters with 5 different ones; shorter non-ASCII text does not excuse a weak ASCII part, so `P@ssw0rd123456!éüßñ` is refused. The result does not depend on your locale. A phrase of several unrelated words works well, in any language. These rules apply when you create or change a passphrase; one set under an earlier, shorter minimum still unlocks.
+
+The list check is modeled on the blocklist guidance in NIST SP 800-63B; it does not claim conformance, and NIST names no particular list. The store is a local file open to offline guessing, so a long passphrase matters more than any rule.
+
+The common-password list is `data/seclists-10k-most-common.txt`, a pinned copy of the SecLists list (MIT License; source, commit and checksum in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)). api-creds finds it next to the script, following symlinks, so keep the `data` directory with the script. If the list is missing, unreadable or altered, creating or changing a passphrase fails with an error; unlocking an existing store, `completion` and `debug` still work. To use another list, set `API_CREDS_PASSWORD_LIST` to its path (one password per line); it replaces the bundled list and is used as is.
 
 ## Usage
 

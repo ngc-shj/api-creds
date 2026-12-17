@@ -1,12 +1,13 @@
 #!/bin/bash
 # Hermetic smoke tests for api-creds. Every case runs against a fresh HOME,
 # XDG_* and TMPDIR under one mktemp -d root; passphrases are piped on stdin.
-# Usage: bash tests/smoke.sh
+# Usage: bash tests/smoke.sh   (SMOKE_ONLY=<name prefix> runs matching cases)
 # shellcheck disable=SC2016,SC2012  # literal $ and backticks in test values are the point; ls output is fixed names
 
 set -uo pipefail
 
 SCRIPT=${API_CREDS_SCRIPT:-"$(cd "$(dirname "$0")/.." && pwd)/api-creds"}
+LIST_SRC="$(cd "$(dirname "${SCRIPT}")" && pwd)/data/seclists-10k-most-common.txt"
 ROOT=$(mktemp -d)
 trap 'rm -rf "${ROOT}"' EXIT
 PW="correct horse battery"
@@ -25,6 +26,13 @@ new_env() {
 }
 
 ac() { bash "${SCRIPT}" "$@"; }
+
+# install_copy DIR: the script and its data as a checkout at DIR
+install_copy() {
+    mkdir -p "$1/data"
+    cp "${SCRIPT}" "$1/api-creds"
+    cp "${LIST_SRC}" "$1/data/"
+}
 
 # Initialise a store holding FOO=$1
 seed() {
@@ -417,7 +425,10 @@ t_common_passphrases_rejected() {
 common password	password12345678
 common password	Password1234567!
 common password	passwordpassword
-common password	letmein-welcome!
+common password	starwars12345678
+common password	StarWars-2024-2025!
+common password	l3tm3in-l3tm3in!!
+common password	p4ssw0rdp4ssw0rd
 common password	P@ssw0rd123456!
 common password	password12345678ü
 common password	ｐａｓｓｗｏｒｄ１２３４５６７
@@ -440,11 +451,21 @@ CASES
 }
 
 t_strong_passphrases_accepted() {
+    local p
+    # A phrase is compared with the list as a whole, so a common word inside it is fine
+    for p in '9471-2285-6630-xyz' '8392-0174-6583-920' 'my admin login on mars' \
+             'my starwars defense plan' 'password manager for my cat'; do
+        new_env
+        printf '%s\n%s\n' "${p}" "${p}" | ac list >/dev/null 2>&1 || { echo "  ${p}" >&2; return 1; }
+        [ -e "${DATA}/.master.key.enc" ] || return 1
+    done
+}
+
+t_strong_non_ascii_passphrases_accepted() {
     local p utf8
     utf8=$(locale -a 2>/dev/null | grep -i -m 1 -E '^(C|en_US)\.utf-?8$')
     [ -n "${utf8}" ] || return 77
-    for p in '9471-2285-6630-xyz' '8392-0174-6583-920' 'my admin login on mars' \
-             '日本語のとても長いパスフレーズです' 'Мой секретный пароль admin'; do
+    for p in '日本語のとても長いパスフレーズです' 'Мой секретный пароль admin'; do
         new_env
         printf '%s\n%s\n' "${p}" "${p}" | LC_ALL=${utf8} ac list >/dev/null 2>&1 || return 1
         [ -e "${DATA}/.master.key.enc" ] || return 1
@@ -454,8 +475,9 @@ t_strong_passphrases_accepted() {
 t_existing_short_passphrase_still_unlocks() {
     new_env
     # A store created while the minimum was 12 characters
-    sed 's/^readonly MIN_PASS_LEN=.*/readonly MIN_PASS_LEN=12/' "${SCRIPT}" > "${T}/old-api-creds"
-    printf '%s\n%s\n' 'twelve chars' 'twelve chars' | bash "${T}/old-api-creds" list >/dev/null 2>&1 || return 1
+    install_copy "${T}/old"
+    sed 's/^readonly MIN_PASS_LEN=.*/readonly MIN_PASS_LEN=12/' "${SCRIPT}" > "${T}/old/api-creds"
+    printf '%s\n%s\n' 'twelve chars' 'twelve chars' | bash "${T}/old/api-creds" list >/dev/null 2>&1 || return 1
     printf '%s\n' 'twelve chars' | ac add FOO bar >/dev/null 2>&1 || return 1
     [ "$(printf '%s\n' 'twelve chars' | ac use FOO 2>/dev/null)" = "export FOO=bar" ]
 }
@@ -840,7 +862,114 @@ t_run_restores_core_limit() {
     [ "${out}" = "1234" ]
 }
 
-for t in $(declare -F | awk '{print $3}' | grep '^t_'); do
+# Installed as a chain of symlinks, relative and absolute, in paths with spaces
+t_symlinked_install_finds_list() {
+    new_env
+    local top=${T} inst="${T}/my apps/api creds" bin="${T}/my bin" link
+    install_copy "${inst}"
+    mkdir -p "${bin}" "${top}/links"
+    ln -s "${inst}/api-creds" "${top}/links/absolute"
+    ln -s "../my apps/api creds/api-creds" "${top}/links/relative"
+    ln -s "../links/relative" "${bin}/chained"
+    ln -s "${top}/links/absolute" "${bin}/api-creds"
+    for link in "${top}/links/absolute" "${top}/links/relative" "${bin}/chained" "${bin}/api-creds"; do
+        new_env
+        printf '%s\n%s\n' "${PW}" "${PW}" | bash "${link}" list >/dev/null 2>&1 || { echo "  ${link}" >&2; return 1; }
+        [ -e "${DATA}/.master.key.enc" ] || return 1
+    done
+    # Found in PATH by name, as "bash api-creds" and "source api-creds" do
+    new_env
+    (cd "${T}" && printf '%s\n%s\n' "${PW}" "${PW}" | PATH="${bin}:${PATH}" bash api-creds list >/dev/null 2>&1) || return 1
+    [ -e "${DATA}/.master.key.enc" ] || return 1
+    new_env
+    (cd "${T}" && printf '%s\n%s\n' "${PW}" "${PW}" | PATH="${bin}:${PATH}" bash -c 'source api-creds list' >/dev/null 2>&1) || return 1
+    [ -e "${DATA}/.master.key.enc" ]
+}
+
+t_sourced_symlink_in_zsh_finds_list() {
+    command -v zsh >/dev/null 2>&1 || return 77
+    new_env
+    local inst="${T}/my apps/api creds" bin="${T}/my bin"
+    install_copy "${inst}"
+    mkdir -p "${bin}"
+    ln -s "../my apps/api creds/api-creds" "${bin}/api-creds"
+    printf '%s\n%s\n' "${PW}" "${PW}" | zsh -f -c 'source "$1" list' _ "${bin}/api-creds" >/dev/null 2>&1 || return 1
+    [ -e "${DATA}/.master.key.enc" ] || return 1
+    new_env
+    (cd "${T}" && printf '%s\n%s\n' "${PW}" "${PW}" | PATH="${bin}:${PATH}" zsh -f -c 'source api-creds list' >/dev/null 2>&1) || return 1
+    [ -e "${DATA}/.master.key.enc" ]
+}
+
+# A broken install refuses new passphrases but still unlocks and diagnoses
+t_missing_list_refuses_new_passphrase_only() {
+    new_env
+    seed secret
+    local inst="${T}/inst" err out
+    install_copy "${inst}"
+    rm "${inst}/data/seclists-10k-most-common.txt"
+    err=$(printf '%s\n%s\n%s\n' "${PW}" "new long passphrase" "new long passphrase" \
+        | bash "${inst}/api-creds" change-passphrase 2>&1 >/dev/null) && return 1
+    printf '%s' "${err}" | grep -q 'common-password list .* is missing' || return 1
+    [ "$(printf '%s\n' "${PW}" | bash "${inst}/api-creds" use FOO 2>/dev/null)" = "export FOO=secret" ] || return 1
+    bash "${inst}/api-creds" completion bash < /dev/null >/dev/null 2>&1 || return 1
+    out=$(bash "${inst}/api-creds" debug < /dev/null 2>/dev/null) || return 1
+    printf '%s' "${out}" | grep -q 'common passwords: .*unusable' || return 1
+    new_env
+    ! printf '%s\n%s\n' "${PW}" "${PW}" | bash "${inst}/api-creds" list >/dev/null 2>&1 || return 1
+    [ ! -e "${DATA}/.master.key.enc" ]
+}
+
+t_unreadable_or_altered_list_refused() {
+    new_env
+    local inst="${T}/inst" err list
+    install_copy "${inst}"
+    list="${inst}/data/seclists-10k-most-common.txt"
+    printf 'extra\n' >> "${list}"
+    err=$(printf '%s\n%s\n' "${PW}" "${PW}" | bash "${inst}/api-creds" list 2>&1 >/dev/null) && return 1
+    printf '%s' "${err}" | grep -q 'does not match its recorded checksum' || return 1
+    [ ! -e "${DATA}/.master.key.enc" ] || return 1
+    cp "${LIST_SRC}" "${list}"
+    chmod 000 "${list}"
+    # root reads it anyway
+    [ -r "${list}" ] && return 77
+    err=$(printf '%s\n%s\n' "${PW}" "${PW}" | bash "${inst}/api-creds" list 2>&1 >/dev/null) && return 1
+    printf '%s' "${err}" | grep -q 'is not readable' || return 1
+    [ ! -e "${DATA}/.master.key.enc" ]
+}
+
+t_password_list_override() {
+    new_env
+    local own="${T}/own list.txt" err
+    printf 'zebracrossing\n' > "${own}"
+    err=$(printf '%s\n%s\n' 'zebra-crossing-2024!' 'zebra-crossing-2024!' \
+        | API_CREDS_PASSWORD_LIST=${own} ac list 2>&1 >/dev/null) && return 1
+    printf '%s' "${err}" | grep -q 'common password' || return 1
+    # The override replaces the bundled list rather than adding to it
+    printf '%s\n%s\n' 'starwars12345678' 'starwars12345678' | API_CREDS_PASSWORD_LIST=${own} ac list >/dev/null 2>&1 || return 1
+    new_env
+    ! printf '%s\n%s\n' "${PW}" "${PW}" | API_CREDS_PASSWORD_LIST="${T}/none" ac list >/dev/null 2>&1
+}
+
+# The passphrase and its derived forms stay off every command line
+t_passphrase_not_in_argv() {
+    new_env
+    local shims="${T}/shims" cmd real p
+    mkdir -p "${shims}"
+    for cmd in grep tr wc openssl sed awk od head tail cat dd mv cp rm; do
+        real=$(command -v "${cmd}") || continue
+        printf '#!/bin/sh\nprintf "%%s\\n" "$0 $*" >> "%s"\nexec "%s" "$@"\n' "${T}/argv.log" "${real}" > "${shims}/${cmd}"
+        chmod +x "${shims}/${cmd}"
+    done
+    for p in 'starwars12345678' 'my starwars defense plan'; do
+        printf '%s\n%s\n' "${p}" "${p}" | PATH="${shims}:${PATH}" ac list >/dev/null 2>&1
+    done
+    [ -e "${DATA}/.master.key.enc" ] || return 1
+    # The shims saw the blocklist lookup, so the check below means something
+    grep -q 'grep -Fqix -f - ' "${T}/argv.log" || return 1
+    ! grep -q -e starwars -e mystarwars "${T}/argv.log"
+}
+
+for t in $(declare -F | awk '{print $3}' | grep "^t_${SMOKE_ONLY:-}"); do
     check "${t#t_}" "${t}"
 done
 echo "passed: ${PASS}, failed: ${FAIL}, skipped: ${SKIP}"

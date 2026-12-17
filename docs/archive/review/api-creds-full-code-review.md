@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 10
+Review round: 11
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -158,6 +158,36 @@ Mutation proof: each of these mutants turns its named test red:
 - the others-length condition removed.
 
 69/69 pass on macOS (both toolchains) and on Linux (both toolchains). On Alpine/musl, 67 pass and 2 are skipped. shellcheck is clean.
+
+### Round 11: bundled common-password list (commit ab26078)
+The user chose to bundle a common-password list, on the conditions set by the third external reviewer.
+
+| ID | Condition | Action |
+|----|-----------|--------|
+| X11a | Not only an exact match: `starwars12345678` is not in the list | Two kinds of candidates are compared with whole entries: the lowercased passphrase, and its base word. To get the base, `@` and `$` and digit runs between letters are read as letters (with `1` as both `i` and `l`), then digits, punctuation and spaces are dropped. A word repeated is counted once. So `starwars12345678` gives `starwars` and `p4ssw0rdp4ssw0rd` gives `password`, but `my starwars defense plan` gives `mystarwarsdefenseplan` and is accepted. |
+| X11b | The passphrase must stay off argv | The candidates are derived in bash and fed to `grep -Fqix -f -` on stdin. Test `passphrase_not_in_argv` logs the argv of grep, tr, wc, openssl, sed, awk and other tools through PATH shims, and also checks that the lookup was seen. |
+| X11c | Pinned, never updated automatically | `data/seclists-10k-most-common.txt` is SecLists commit `913b327`. URL, SHA-256 and the full MIT licence are in `THIRD_PARTY_NOTICES`. The script checks the SHA-256 before use. |
+| X11d | Fail closed only for new passphrases | `new_passphrase` looks for the list before prompting. Setup and `change-passphrase` stop with an error when the list is missing, unreadable or altered. Unlocking, `completion` and `debug` still work, and `debug` shows the state of the list. `API_CREDS_PASSWORD_LIST` overrides the list (with no checksum check). The 30-word built-in list is gone, so there is no silent fallback. |
+| X11e | Symlink resolution without `readlink -f` | `script_dir` follows `BASH_SOURCE[0]` with `readlink` and `cd -P`, one link at a time, up to 40 hops. Test `symlinked_install_finds_list` covers absolute, relative and chained links, paths with spaces, and `bash api-creds` and `source api-creds` found through PATH. Test `sourced_symlink_in_zsh_finds_list` covers zsh. |
+| R11-1 (found while testing X11e) | `bash api-creds` found through PATH was treated as sourced, because `$0` was the bare name and `BASH_SOURCE[0]` was the full path. The command ran twice, and the second run hit a top-level `return`. | Sourcing is detected with `(return 0 2>/dev/null)`. |
+
+Not covered by the base-word rule: a common entry that ends in digits (`trustno1`) when it is repeated. Four of the old built-in words (`passwrd`, `administrator`, `trustno`, `login`) are not in the list.
+
+Mutation proof: each of these mutants turns its named test red:
+- blocklist hit ignored;
+- no base candidates;
+- no digit leetspeak;
+- no `@` leetspeak;
+- no repetition reduction;
+- substring instead of whole-entry match (fails `strong_passphrases_accepted`);
+- no upfront list check;
+- no checksum check;
+- symlinks not followed;
+- the old sourced detection;
+- override ignored;
+- candidates passed with `grep -e`.
+
+75/75 pass on macOS (both toolchains) and on Linux (Linuxbrew OpenSSL 4.1.0, and system OpenSSL 3.0.13). On Alpine/musl with busybox grep, run as a non-root user, 73 pass and 3 are skipped (zsh twice, and the UTF-8 locale). shellcheck is clean.
 
 ### Final status
 Rounds 1–6 resolved every Critical, Major and Minor finding; the round-6 change was test-only and was mutation-proven by the orchestrator rather than by another review round. Accepted items: F4 (fd 9 collision), F5 (lock held during the prompt; stale encrypted temp files), T-R3-9 (no per-test timeout), T-R4-2 (unreachable `run` export-failure branch), F9 / S4 (plaintext names cache; v1 data has no integrity). The Linux `flock(1)` path and GNU `shred` were later verified on a Linux host (see the Environment Verification Report).
