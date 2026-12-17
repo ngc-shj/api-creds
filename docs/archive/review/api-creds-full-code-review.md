@@ -80,7 +80,7 @@ A single agent reviewed the round-5 diff from all three angles. Functionality, s
 |----|-----|---------|--------|
 | T-R6-1 | Minor | Two migration messages were untested: the "not a valid variable name" error and the `API_CREDS_DROP_INVALID_ENTRIES=1` drop warning. Reverting either to a raw name left the suite green. | Test: `v0_invalid_name_error_is_quoted`. Reverting either message turns it red. 60/60 pass. |
 
-### Round 7: second external review (commit e2c0e8d)
+### Round 7: second external review (commit 803341c)
 The user pasted a follow-up external review. It accepted the earlier fixes and found the following.
 
 | ID | Sev | Finding | Action |
