@@ -639,6 +639,18 @@ t_v0_reserved_name_refuses_migration() {
     [ -e "${DATA}/.master.key" ]
 }
 
+t_v0_invalid_name_error_is_quoted() {
+    new_env
+    make_v0_store $'FOO="ok"\nBAD\e]0;pwn\a="x"'
+    local err
+    err=$(printf '%s\n%s\n' "${PW}" "${PW}" | ac list 2>&1 >/dev/null) && return 1
+    printf '%s' "${err}" | grep -q 'not a valid variable name' || return 1
+    case ${err} in *$'\e'*) return 1 ;; esac
+    err=$(printf '%s\n%s\n' "${PW}" "${PW}" | API_CREDS_DROP_INVALID_ENTRIES=1 ac list 2>&1 >/dev/null) || return 1
+    printf '%s' "${err}" | grep -q 'Dropping legacy entry' || return 1
+    case ${err} in *$'\e'*) return 1 ;; esac
+}
+
 t_completion_help_runs_nothing() {
     new_env
     local out

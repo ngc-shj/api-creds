@@ -73,6 +73,16 @@ The functionality expert reported no findings.
 
 Mutation proof: printing the name raw, dropping `SPROMPT` or `JDK_JAVA_OPTIONS`, and making `run` exit 1 all turn the named tests red. None of these mutants produces a skip. 59/59 pass. shellcheck is clean.
 
+### Round 6 findings (commit a7ae9cc)
+A single agent reviewed the round-5 diff from all three angles. Functionality, security and bash 3.2 portability had no findings, and no raw echo of unauthenticated legacy data remains.
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| T-R6-1 | Minor | Two migration messages were untested: the "not a valid variable name" error and the `API_CREDS_DROP_INVALID_ENTRIES=1` drop warning. Reverting either to a raw name left the suite green. | Test: `v0_invalid_name_error_is_quoted`. Reverting either message turns it red. 60/60 pass. |
+
+### Final status
+Rounds 1–6 resolved every Critical, Major and Minor finding; the round-6 change was test-only and was mutation-proven by the orchestrator rather than by another review round. Accepted items: F4 (fd 9 collision), F5 (lock held during the prompt; stale encrypted temp files), T-R3-9 (no per-test timeout), T-R4-2 (unreachable `run` export-failure branch), F9 / S4 (plaintext names cache; v1 data has no integrity). Blocked-deferred: the Linux `flock(1)` path and GNU `shred` were not executed (macOS only).
+
 ## Environment Verification Report
 N/A — no environment constraints declared in Phase 1. ssh-agent paths were not executed by any expert.
 
