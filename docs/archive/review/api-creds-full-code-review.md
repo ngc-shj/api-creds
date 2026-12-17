@@ -81,7 +81,7 @@ A single agent reviewed the round-5 diff from all three angles. Functionality, s
 | T-R6-1 | Minor | Two migration messages were untested: the "not a valid variable name" error and the `API_CREDS_DROP_INVALID_ENTRIES=1` drop warning. Reverting either to a raw name left the suite green. | Test: `v0_invalid_name_error_is_quoted`. Reverting either message turns it red. 60/60 pass. |
 
 ### Final status
-Rounds 1–6 resolved every Critical, Major and Minor finding; the round-6 change was test-only and was mutation-proven by the orchestrator rather than by another review round. Accepted items: F4 (fd 9 collision), F5 (lock held during the prompt; stale encrypted temp files), T-R3-9 (no per-test timeout), T-R4-2 (unreachable `run` export-failure branch), F9 / S4 (plaintext names cache; v1 data has no integrity). Blocked-deferred: the Linux `flock(1)` path and GNU `shred` were not executed (macOS only).
+Rounds 1–6 resolved every Critical, Major and Minor finding; the round-6 change was test-only and was mutation-proven by the orchestrator rather than by another review round. Accepted items: F4 (fd 9 collision), F5 (lock held during the prompt; stale encrypted temp files), T-R3-9 (no per-test timeout), T-R4-2 (unreachable `run` export-failure branch), F9 / S4 (plaintext names cache; v1 data has no integrity). The Linux `flock(1)` path and GNU `shred` were later verified on a Linux host (see the Environment Verification Report).
 
 ## Environment Verification Report
 N/A — no environment constraints declared in Phase 1. ssh-agent paths were not executed by any expert.
@@ -147,4 +147,8 @@ Environment: 45/45 pass with OpenSSL 4.0.3 and with LibreSSL 3.3.6 and no `shred
 ## Environment Verification Report
 - verified-local: `bash tests/smoke.sh` passes on macOS with bash 3.2.57 and OpenSSL 4.0.3, and with `PATH=/usr/bin:/bin` (LibreSSL 3.3.6, no `shred`).
 - verified-local: a store created by the released 1.0 script (`git show master:api-creds`) migrated, and its values were preserved.
-- blocked-deferred: the GNU/Linux `flock(1)` path and GNU `shred` were not run. No Linux host is available in this session, and there was no Phase 1 constraint entry because this review was started without a plan. Worst case: on Linux, a `flock -w` failure would make every store command fail loudly. It would not corrupt data, since the lock failure paths return errors. Cost to close: one Linux CI job running `tests/smoke.sh`.
+- verified-local (Linux, after round 6): `bash tests/smoke.sh` passes 60/60 on Ubuntu aarch64 (kernel 6.17) with bash 5.2.21. This held with two toolchains:
+  - Linuxbrew OpenSSL 4.1.0, util-linux `flock` and GNU `shred`.
+  - `PATH=/usr/bin:/bin`, with OpenSSL 3.0.13 and the system `flock` and `shred`.
+- Linux lock proof: with `flock` hidden from PATH, the perl `flock` fallback also passes 60/60. A mutant that skips `flock -w 60 9` fails `concurrent_adds_keep_both`, so the `flock(1)` path is the one actually serialising writers.
+- Still not run anywhere: shellcheck on Linux (not installed there; it is clean on macOS), and a per-test timeout.
