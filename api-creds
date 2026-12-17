@@ -318,8 +318,10 @@ get_passphrase() {
 # weak_passphrase P: prints why P is too easy to guess; fails when it is not.
 # Applies only to new passphrases; existing ones still unlock.
 weak_passphrase() {
-    local p=$1 lower core seen="" c i distinct=0 letters digits seq word rest variant
-    if [ ${#p} -lt ${MIN_PASS_LEN} ]; then
+    local p=$1 chars seen="" c i distinct=0
+    # Characters, counted alike in every locale: bytes that start a character
+    chars=$(printf '%s' "${p}" | LC_ALL=C tr -d '\200-\277' | wc -c | tr -d ' ')
+    if [ "${chars}" -lt ${MIN_PASS_LEN} ]; then
         echo "Passphrase must be at least ${MIN_PASS_LEN} characters."
         return 0
     fi
@@ -335,25 +337,78 @@ weak_passphrase() {
         echo "Passphrase is too repetitive."
         return 0
     fi
+    ascii_view "${p}"
+    # Plenty of other text (CJK, Cyrillic, ...) is beyond these ASCII rules
+    if [ "${ASCII_VIEW_OTHERS}" -ge 4 ]; then
+        return 1
+    fi
+    weak_ascii_passphrase "${ASCII_VIEW}"
+}
+
+# ascii_view P: sets ASCII_VIEW to P with full-width forms (as typed through a
+# Japanese IME) folded to ASCII and other non-ASCII characters dropped, and
+# ASCII_VIEW_OTHERS to the number of distinct characters dropped.
+ascii_view() {
+    local LC_ALL=C
+    local p=$1 i=0 b b2 b3 len ch code oct others=""
+    ASCII_VIEW=""
+    ASCII_VIEW_OTHERS=0
+    while [ ${i} -lt ${#p} ]; do
+        ch=${p:i:1}
+        printf -v b '%d' "'${ch}"
+        if [ "${b}" -lt 0 ]; then b=$((b + 256)); fi
+        if [ "${b}" -lt 128 ]; then
+            ASCII_VIEW+=${ch}
+            i=$((i + 1))
+            continue
+        fi
+        if [ "${b}" -ge 240 ]; then len=4; elif [ "${b}" -ge 224 ]; then len=3; else len=2; fi
+        ch=${p:i:len}
+        code=0
+        if [ "${b}" = 239 ] && [ ${len} = 3 ]; then
+            printf -v b2 '%d' "'${p:i+1:1}"
+            printf -v b3 '%d' "'${p:i+2:1}"
+            if [ "${b2}" -lt 0 ]; then b2=$((b2 + 256)); fi
+            if [ "${b3}" -lt 0 ]; then b3=$((b3 + 256)); fi
+            # U+FF01..U+FF5E are the full-width forms of ASCII 0x21..0x7E
+            if [ "${b2}" = 188 ] && [ "${b3}" -ge 129 ] && [ "${b3}" -le 191 ]; then
+                code=$((b3 - 96))
+            elif [ "${b2}" = 189 ] && [ "${b3}" -ge 128 ] && [ "${b3}" -le 158 ]; then
+                code=$((b3 - 32))
+            fi
+        fi
+        if [ ${code} -gt 0 ]; then
+            printf -v oct '%03o' "${code}"
+            printf -v ch '%b' "\\0${oct}"
+            ASCII_VIEW+=${ch}
+        else
+            case ${others} in
+                *"${ch}"*) ;;
+                *) others+=${ch}; ASCII_VIEW_OTHERS=$((ASCII_VIEW_OTHERS + 1)) ;;
+            esac
+        fi
+        i=$((i + len))
+    done
+}
+
+weak_ascii_passphrase() {
+    local p=$1 lower core letters digits word rest variant
     if [[ ${p} =~ ^[0-9]+$ ]]; then
         echo "Passphrase is only digits."
         return 0
     fi
     lower=$(printf '%s' "${p}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
-    # Non-ASCII bytes survive this, so such passphrases are not judged as ASCII
     core=$(printf '%s' "${lower}" | LC_ALL=C tr -d '[:punct:][:space:]')
     if [ -z "${core}" ]; then
         echo "Passphrase has no letters or digits."
         return 0
     fi
-    if [ -z "$(printf '%s' "${core}" | LC_ALL=C tr -d '[:lower:][:digit:]')" ]; then
-        # Judged as a whole and as its letters and digits apart ("qwerty12345")
-        letters=$(printf '%s' "${core}" | LC_ALL=C tr -cd '[:lower:]')
-        digits=$(printf '%s' "${core}" | LC_ALL=C tr -cd '[:digit:]')
-        if is_sequence "${core}" || { is_sequence "${letters}" && is_sequence "${digits}"; }; then
-            echo "Passphrase is a keyboard, alphabet or digit sequence."
-            return 0
-        fi
+    # Judged as a whole and as its letters and digits apart ("qwerty12345")
+    letters=$(printf '%s' "${core}" | LC_ALL=C tr -cd '[:lower:]')
+    digits=$(printf '%s' "${core}" | LC_ALL=C tr -cd '[:digit:]')
+    if is_sequence "${core}" || { is_sequence "${letters}" && is_sequence "${digits}"; }; then
+        echo "Passphrase is a keyboard, alphabet or digit sequence."
+        return 0
     fi
     # shellcheck disable=SC2016  # the literal characters @, $ and 0 are mapped
     for variant in "${lower}" "$(printf '%s' "${lower}" | LC_ALL=C tr '@$0' 'aso')"; do
@@ -1028,6 +1083,12 @@ rotate_key() {
     info "Encryption key rotated and credentials re-encrypted."
 }
 
+set_signal_traps() {
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
 reset_store() {
     local answer stamp f bak i
     local -a files=() moved=()
@@ -1057,7 +1118,7 @@ reset_store() {
         fi
         files+=("${f}")
     done
-    # Ctrl-C between two moves would leave the store half reset
+    # Ctrl-C between two moves would leave the store half reset; it is ignored
     trap '' HUP INT TERM
     for f in ${files[@]+"${files[@]}"}; do
         if ! mv "${f}" "${f}.${stamp}.bak"; then
@@ -1066,13 +1127,12 @@ reset_store() {
                 mv "${moved[i]}.${stamp}.bak" "${moved[i]}" ||
                     err "Could not restore ${moved[i]} from ${moved[i]}.${stamp}.bak; move it back by hand."
             done
+            set_signal_traps
             return 1
         fi
         moved+=("${f}")
     done
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    set_signal_traps
     for f in ${moved[@]+"${moved[@]}"}; do
         info "Backed up ${f} to ${f}.${stamp}.bak"
     done
@@ -1285,8 +1345,6 @@ main() {
 }
 
 trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+set_signal_traps
 
 main "$@"

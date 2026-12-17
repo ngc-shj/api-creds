@@ -403,23 +403,41 @@ t_short_passphrase_rejected() {
 
 t_common_passphrases_rejected() {
     new_env
-    local p err
-    for p in 'password12345678' 'Password1234567!' 'passwordpassword' 'qwertyuiop12345' \
-             'a12345678901234' '839201746583920' 'aaaaaaaaaaaaaaaaa' 'letmein-welcome!' \
-             'P@ssw0rd123456!' '1qaz2wsx3edc4rfv' '~!@#$%^&*()_+-='; do
+    local reason p err
+    # Each line: the reason that must be given, a tab, the passphrase
+    while IFS=$'\t' read -r reason p; do
         err=$(printf '%s\n%s\n' "${p}" "${p}" | ac list 2>&1 >/dev/null) && return 1
-        printf '%s' "${err}" | grep -q 'several unrelated words' || return 1
+        printf '%s' "${err}" | grep -q "${reason}" || { echo "  ${p}: ${err}" >&2; return 1; }
         [ ! -e "${DATA}/.master.key.enc" ] || return 1
-    done
-    # Common words inside an otherwise unguessable phrase are fine
-    printf '%s\n%s\n' 'my admin login on mars' 'my admin login on mars' | ac list >/dev/null 2>&1
+    done <<'CASES'
+common password	password12345678
+common password	Password1234567!
+common password	passwordpassword
+common password	letmein-welcome!
+common password	P@ssw0rd123456!
+common password	password12345678ü
+common password	ｐａｓｓｗｏｒｄ１２３４５６７
+sequence	qwertyuiop12345
+sequence	a12345678901234
+sequence	1qaz2wsx3edc4rfv
+sequence	qwertyuiop12345ß
+sequence	qwerty·uiop·asdf
+only digits	839201746583920
+only digits	１２３４５６７８９０１２３４５
+too repetitive	aaaaaaaaaaaaaaaaa
+no letters or digits	~!@#$%^&*()_+-=
+CASES
+    # Five CJK characters are 15 bytes; length counts characters in any locale
+    err=$(printf '%s\n%s\n' '日本語です' '日本語です' | LC_ALL=C ac list 2>&1 >/dev/null) && return 1
+    printf '%s' "${err}" | grep -q 'at least 15 characters'
 }
 
 t_strong_passphrases_accepted() {
     local p utf8
     utf8=$(locale -a 2>/dev/null | grep -i -m 1 -E '^(C|en_US)\.utf-?8$')
     [ -n "${utf8}" ] || return 77
-    for p in '9471-2285-6630-xyz' '日本語のとても長いパスフレーズです' 'Мой секретный пароль admin'; do
+    for p in '9471-2285-6630-xyz' '8392-0174-6583-920' 'my admin login on mars' \
+             '日本語のとても長いパスフレーズです' 'Мой секретный пароль admin'; do
         new_env
         printf '%s\n%s\n' "${p}" "${p}" | LC_ALL=${utf8} ac list >/dev/null 2>&1 || return 1
         [ -e "${DATA}/.master.key.enc" ] || return 1
@@ -730,15 +748,18 @@ t_reset_failed_move_rolls_back() {
     [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
 }
 
-t_reset_ignores_interrupt_between_moves() {
-    new_env
-    seed secret
-    mkdir -p "${T}/bin"
-    # Ctrl-C arrives right after the credentials file is moved
-    printf '#!/bin/sh\n/bin/mv "$@" || exit 1\ncase $1 in *credentials.enc) kill -INT $PPID ;; esac\n' > "${T}/bin/mv"
-    chmod +x "${T}/bin/mv"
-    PATH="${T}/bin:${PATH}" ac reset --yes >/dev/null 2>&1
-    [ ! -e "${CONF}/credentials.enc" ] && [ ! -e "${DATA}/.master.key.enc" ]
+t_reset_ignores_signals_between_moves() {
+    local sig
+    for sig in INT HUP TERM; do
+        new_env
+        seed secret
+        mkdir -p "${T}/bin"
+        # The signal arrives right after the credentials file is moved
+        printf '#!/bin/sh\n/bin/mv "$@" || exit 1\ncase $1 in *credentials.enc) kill -%s $PPID ;; esac\n' "${sig}" > "${T}/bin/mv"
+        chmod +x "${T}/bin/mv"
+        PATH="${T}/bin:${PATH}" ac reset --yes >/dev/null 2>&1
+        [ ! -e "${CONF}/credentials.enc" ] && [ ! -e "${DATA}/.master.key.enc" ] || return 1
+    done
 }
 
 t_completion_help_runs_nothing() {

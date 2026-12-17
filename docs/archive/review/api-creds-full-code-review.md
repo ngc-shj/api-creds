@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 8
+Review round: 9
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -111,7 +111,31 @@ One agent reviewed round 7 from all three angles. X6 and the reset rollback were
 
 Mutation proof: removing the signal guard, the digits-only rule, or the leet pass turns the named test red, and so does going back to `fold \| sort` counting. The symbol-only rule is also covered by the sequence check, which is accepted as defence in depth. A letters/digits contiguity condition made no observable difference, so it was removed. 68/68 pass.
 
-Known limits: the blocklist is a short built-in list, not a breach corpus. Under the C locale, length is counted in bytes, so 5 CJK characters reach the 15 minimum.
+Known limit: the blocklist is a short built-in list, not a breach corpus.
+
+### Round 9 findings (commit 9053f84)
+One agent reviewed round 8 from all three angles. It checked glob characters, backslashes, invalid UTF-8, performance up to 4000 characters, and argv exposure, and found no problems with any of them.
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| R9-M1 | Major | One non-ASCII character switched off the sequence and blocklist checks, so `password12345678ü` and `qwertyuiop12345ß` were accepted. Full-width input (`１２３…`, `ｐａｓｓｗｏｒｄ…`) also got through. | `ascii_view` folds full-width forms (U+FF01–FF5E) to ASCII and drops other non-ASCII characters, counting the distinct ones it drops. The ASCII rules then judge what is left, unless at least 4 distinct other characters were dropped (real CJK or Cyrillic text). |
+| R9-m1 | Minor | The rollback path returned with signals still ignored, and the restore copied the global traps | `set_signal_traps` is shared and runs on both paths. |
+| R9-m3 | Minor | The README said Ctrl-C was "held off" | It now says "ignored". |
+| R9-m4 | Minor | Under the C locale, length was counted in bytes | Length counts the bytes that start a character, the same in every locale. |
+| R9-m5 | Minor | The empty-core rule and the `rest != variant` guard survived mutation | Each rejected case now asserts its reason, and `8392-0174-6583-920` is in the accepted set. |
+| R9-m6 | Minor | The signal test covered INT only | It loops over INT, HUP and TERM. |
+
+R9-m2 (`mv` inherits the ignored signals) is accepted: a rename is atomic, and only a hung network mount would need SIGKILL.
+
+Mutation proof: each of these mutants turns its named test red:
+- removing the empty-core rule;
+- removing the guard;
+- setting the others threshold to 1;
+- removing full-width folding;
+- guarding INT only;
+- counting length with `${#p}`.
+
+A special case for the ideographic space made no observable difference and was removed. 68/68 pass on macOS (both toolchains) and on Linux (both toolchains). shellcheck is clean.
 
 ### Final status
 Rounds 1–6 resolved every Critical, Major and Minor finding; the round-6 change was test-only and was mutation-proven by the orchestrator rather than by another review round. Accepted items: F4 (fd 9 collision), F5 (lock held during the prompt; stale encrypted temp files), T-R3-9 (no per-test timeout), T-R4-2 (unreachable `run` export-failure branch), F9 / S4 (plaintext names cache; v1 data has no integrity). The Linux `flock(1)` path and GNU `shred` were later verified on a Linux host (see the Environment Verification Report).

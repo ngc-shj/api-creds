@@ -34,7 +34,7 @@ The first command that needs the store asks you to create a passphrase. It must 
 - digits only, or no letters or digits at all;
 - fewer than 5 different characters.
 
-So `password12345678`, `P@ssw0rd123456!` and `qwertyuiop12345` will not do. A phrase of several unrelated words works well, in any language. These rules apply when you create or change a passphrase; one set under an earlier, shorter minimum still unlocks.
+So `password12345678`, `P@ssw0rd123456!` and `qwertyuiop12345` will not do. Full-width letters and digits count as their ASCII forms, and an extra accented letter does not get a weak passphrase past these rules. A phrase of several unrelated words works well, in any language. These rules apply when you create or change a passphrase; one set under an earlier, shorter minimum still unlocks.
 
 ## Usage
 
@@ -92,7 +92,7 @@ api-creds debug
 
 # Start over with a new master key, e.g. after losing the passphrase.
 # Asks you to type RESET (or pass --yes); the old files are kept as *.bak.
-# If any file cannot be backed up, nothing is changed; Ctrl-C is held off while files move.
+# If any file cannot be backed up, nothing is changed; Ctrl-C is ignored while files move.
 api-creds reset
 ```
 
