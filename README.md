@@ -15,18 +15,17 @@ A security-enhanced command-line utility for securely storing and using API cred
 ## Installation
 
 ```bash
-# Clone the repository
 git clone https://github.com/ngc-shj/api-creds.git
-
-# Make the script executable
-chmod +x api-creds/api-creds
-
-# Create a symlink in your PATH (optional)
-ln -s "$(pwd)/api-creds/api-creds" ~/.local/bin/api-creds
+cd api-creds
+./install.sh                  # or: ./install.sh --prefix /some/dir
 
 # Show how to set up shell completion (optional)
 api-creds completion
 ```
+
+`install.sh` copies the script, its common-password list and the licence files to `~/.local/lib/api-creds` and links `~/.local/bin/api-creds` to it, so the checkout can be moved or deleted afterwards. It checks the list against the checksum recorded in the script first, and changes nothing if the check fails. Run it again from an updated checkout to upgrade. `./install.sh --uninstall` removes only what it installed; your credentials are kept. It does not replace a file, or a link pointing elsewhere, at `~/.local/bin/api-creds`: if you linked the script by hand earlier, remove that link first.
+
+Running the script straight from the checkout, or through your own symlink to it, also works, as long as the `data` directory stays next to it.
 
 The first command that needs the store asks you to create a passphrase. It must be at least 15 characters. The following are refused:
 - a common password: one of the 10,000 in the bundled list (plus a few words it lacks, such as `administrator`), compared with the whole passphrase, with its letters and digits (`trustno1-trustno1`), and with its base word (digits, punctuation and spaces dropped, leetspeak such as `@`, `$` or `0` undone); a repeated word counts once;
@@ -53,7 +52,7 @@ api-creds add OPENAI_API_KEY
 api-creds add OPENAI_API_KEY sk-abcdef123456
 ```
 
-Names must be valid environment variable names (letters, digits, `_`). Names that control the shell or program loading (`PATH`, `IFS`, `PROMPT_COMMAND`, `LD_*`, `DYLD_*`, `BASH_*`, ...) are refused. Values must be a single line; any characters are stored and returned verbatim.
+Names must be valid environment variable names (letters, digits, `_`). Names that control the shell or program loading (`PATH`, `IFS`, `PROMPT_COMMAND`, `LD_*`, `DYLD_*`, `BASH_*`, ...) are refused, as are interpreter and tool variables such as `NODE_PATH`, `CLASSPATH`, `GIT_SSH_COMMAND` and `PAGER`. This is a denylist of known names, not a guarantee: every name you store is exported by `run` and printed by `use` and `export`, so store API credentials only, under names you recognise, and check `list` after upgrading from 1.x. Values must be a single line; any characters are stored and returned verbatim.
 
 ### Using API Keys
 
