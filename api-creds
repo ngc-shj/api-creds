@@ -433,8 +433,9 @@ weak_ascii_passphrase() {
     fi
     candidates=$(common_password_candidates "${lower}")
     for word in ${EXTRA_COMMON_PASSWORDS}; do
-        case ${TAB}${candidates//$'\n'/${TAB}}${TAB} in
-            *"${TAB}${word}${TAB}"*) echo "Passphrase is a common password."; return 0 ;;
+        # Newlines bound the candidates: a passphrase cannot hold one
+        case $'\n'"${candidates}"$'\n' in
+            *$'\n'"${word}"$'\n'*) echo "Passphrase is a common password."; return 0 ;;
         esac
     done
     # Patterns on stdin: the passphrase never reaches grep's command line

@@ -458,7 +458,8 @@ t_strong_passphrases_accepted() {
     local p
     # A phrase is compared with the list as a whole, so a common word inside it is fine
     for p in '9471-2285-6630-xyz' '8392-0174-6583-920' 'my admin login on mars' \
-             'my starwars defense plan' 'password manager for my cat'; do
+             'my starwars defense plan' 'password manager for my cat' \
+             "my${TAB_CHAR}administrator${TAB_CHAR}defense plan 2026!"; do
         new_env
         printf '%s\n%s\n' "${p}" "${p}" | ac list >/dev/null 2>&1 || { echo "  ${p}" >&2; return 1; }
         [ -e "${DATA}/.master.key.enc" ] || return 1

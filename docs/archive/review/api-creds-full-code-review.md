@@ -1,6 +1,6 @@
 # Code Review: api-creds-full
 Date: 2026-12-17
-Review round: 12
+Review round: 13
 Target: whole working tree (`api-creds` with uncommitted changes, `README.md`) — no plan / deviation log
 
 ## Changes from Previous Round
@@ -171,20 +171,6 @@ The user chose to bundle a common-password list, on the conditions set by the th
 | X11e | Symlink resolution without `readlink -f` | `script_dir` follows `BASH_SOURCE[0]` with `readlink` and `cd -P`, one link at a time, up to 40 hops. Test `symlinked_install_finds_list` covers absolute, relative and chained links, paths with spaces, and `bash api-creds` and `source api-creds` found through PATH. Test `sourced_symlink_in_zsh_finds_list` covers zsh. |
 | R11-1 (found while testing X11e) | `bash api-creds` found through PATH was treated as sourced, because `$0` was the bare name and `BASH_SOURCE[0]` was the full path. The command ran twice, and the second run hit a top-level `return`. | Sourcing is detected with `(return 0 2>/dev/null)`. |
 
-### Round 12: fourth external review (commit b170faf)
-
-| ID | Sev | Finding | Action |
-|----|-----|---------|--------|
-| X12 | Medium | A repeated list entry that holds digits was accepted (`trustno1trustno1`), because repetition was reduced only after digits were dropped. Four words of the old built-in list are not in SecLists, so `administrator123456` and `loginloginlogin1` became accepted (a regression). | A third candidate keeps letters and digits and is reduced by repetition (`trustno1-trustno1` gives `trustno1`); `shortest_unit` does the reduction for every form. `EXTRA_COMMON_PASSWORDS` (`administrator login passwrd trustno`) is checked against the candidates in bash, in addition to whichever list is used. It is not a fallback. The four passphrases are added to `common_passphrases_rejected`. |
-| X13 | Low | Round 11 was recorded with the wrong commit id | Corrected to `b170faf`. |
-
-Mutation proof: each of these mutants turns `common_passphrases_rejected` red:
-- no letters-and-digits candidate;
-- the extra words not checked;
-- no repetition reduction.
-
-`shortest_unit` compares the string with itself shifted by each candidate period, so the cost stays linear per divisor; a 4,000-character passphrase still finishes in about 5 s on bash 3.2, including key setup. 76/76 pass on macOS and Linux (both toolchains each); on Alpine 73 pass and 3 are skipped. shellcheck is clean.
-
 Mutation proof: each of these mutants turns its named test red:
 - blocklist hit ignored;
 - no base candidates;
@@ -199,7 +185,30 @@ Mutation proof: each of these mutants turns its named test red:
 - override ignored;
 - candidates passed with `grep -e`.
 
-75/75 pass on macOS (both toolchains) and on Linux (Linuxbrew OpenSSL 4.1.0, and system OpenSSL 3.0.13). On Alpine/musl with busybox grep, run as a non-root user, 73 pass and 3 are skipped (zsh twice, and the UTF-8 locale). shellcheck is clean.
+After round 11, 75/75 pass on macOS (both toolchains) and on Linux (Linuxbrew OpenSSL 4.1.0, and system OpenSSL 3.0.13). On Alpine/musl with busybox grep, run as a non-root user, 73 pass and 3 are skipped (zsh twice, and the UTF-8 locale). shellcheck is clean.
+
+### Round 12: fourth external review (commit d4e1071)
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| X12 | Medium | A repeated list entry that holds digits was accepted (`trustno1trustno1`), because repetition was reduced only after digits were dropped. Four words of the old built-in list are not in SecLists, so `administrator123456` and `loginloginlogin1` became accepted (a regression). | A third candidate keeps letters and digits and is reduced by repetition (`trustno1-trustno1` gives `trustno1`); `shortest_unit` does the reduction for every form. `EXTRA_COMMON_PASSWORDS` (`administrator login passwrd trustno`) is checked against the candidates in bash, in addition to whichever list is used. It is not a fallback. The four passphrases are added to `common_passphrases_rejected`. |
+| X13 | Low | Round 11 was recorded with the wrong commit id | Corrected to `b170faf`. |
+
+Mutation proof: each of these mutants turns `common_passphrases_rejected` red:
+- no letters-and-digits candidate;
+- the extra words not checked;
+- no repetition reduction.
+
+`shortest_unit` compares the string with itself shifted by each candidate period, so the cost stays linear per divisor; a 4,000-character passphrase still finishes in about 5 s on bash 3.2, including key setup. After round 12, 76/76 pass on macOS and Linux (both toolchains each); on Alpine 73 pass and 3 are skipped. shellcheck is clean.
+
+### Round 13: fifth external review (commit d4e1071)
+
+| ID | Sev | Finding | Action |
+|----|-----|---------|--------|
+| X14 | Low | The extra-word check joined the candidates with tabs, but a passphrase can hold tabs, so `my<TAB>administrator<TAB>defense plan 2026!` was refused | Candidates are matched on newline boundaries, which a passphrase cannot contain. `strong_passphrases_accepted` adds the tab case. |
+| X15 | Info | Round 12 was recorded with the wrong commit id, and the round-11 and round-12 sections were interleaved | Round 12 now names `d4e1071` and follows the round-11 section. |
+
+Mutation proof: with the tab boundary restored, `strong_passphrases_accepted` fails.
 
 ### Final status
 Rounds 1–6 resolved every Critical, Major and Minor finding; the round-6 change was test-only and was mutation-proven by the orchestrator rather than by another review round. Accepted items: F4 (fd 9 collision), F5 (lock held during the prompt; stale encrypted temp files), T-R3-9 (no per-test timeout), T-R4-2 (unreachable `run` export-failure branch), F9 / S4 (plaintext names cache; v1 data has no integrity). The Linux `flock(1)` path and GNU `shred` were later verified on a Linux host (see the Environment Verification Report).
