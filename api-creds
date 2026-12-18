@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # api-creds - encrypted store for AI API credentials
 #
@@ -283,15 +283,24 @@ ct_equal() {
     [ "${a}" = "${b}" ]
 }
 
-# Names that change how shells, loaders or interpreters behave are refused, so
-# a stored "credential" can never redirect code (eval of use/export, run).
+# Known names that change how shells, loaders, interpreters or common tools
+# load or run code are refused (eval of use/export, run). A denylist cannot know
+# every variable every program reads, so this narrows the risk of a planted
+# entry rather than ruling it out.
 is_reserved_name() {
     case "$1" in
         PATH|IFS|CDPATH|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|GLOBIGNORE|PROMPT_COMMAND|PS[0-9]|\
         PROMPT|PROMPT[0-9]|RPROMPT|RPS[0-9]|SPROMPT|\
-        GCONV_PATH|OPENSSL_CONF|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|\
         HOME|SHELL|USER|LOGNAME|TERM|TMPDIR|UID|EUID|PPID|FUNCNEST|ZDOTDIR|\
-        BASH|BASH_*|LD_*|DYLD_*|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|PERL5OPT|PERL5LIB|RUBYOPT|RUBYLIB)
+        BASH|BASH_*|LD_*|DYLD_*|GCONV_PATH|\
+        OPENSSL_CONF|OPENSSL_MODULES|OPENSSL_ENGINES|\
+        PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|PYTHONUSERBASE|PYTHONBREAKPOINT|\
+        NODE_OPTIONS|NODE_PATH|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB|RUBYOPT|RUBYLIB|GEM_HOME|GEM_PATH|\
+        LUA_PATH|LUA_PATH_*|LUA_CPATH|LUA_CPATH_*|LUA_INIT|LUA_INIT_*|\
+        CLASSPATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|\
+        GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_ASKPASS|GIT_EDITOR|GIT_PAGER|GIT_EXTERNAL_DIFF|\
+        GIT_PROXY_COMMAND|GIT_CONFIG|GIT_CONFIG_*|SSH_ASKPASS|\
+        PAGER|MANPAGER|EDITOR|VISUAL|BROWSER|LESSOPEN|LESSCLOSE)
             return 0 ;;
     esac
     return 1
@@ -439,7 +448,7 @@ weak_ascii_passphrase() {
         esac
     done
     # Patterns on stdin: the passphrase never reaches grep's command line
-    printf '%s\n' "${candidates}" | LC_ALL=C grep -Fqix -f - "${PASSWORD_LIST}" || rc=$?
+    printf '%s\n' "${candidates}" | LC_ALL=C grep -Fqix -f - -- "${PASSWORD_LIST}" || rc=$?
     case ${rc} in
         0) echo "Passphrase is a common password."; return 0 ;;
         1) ;;

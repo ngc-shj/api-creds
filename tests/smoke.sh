@@ -8,6 +8,7 @@ set -uo pipefail
 
 SCRIPT=${API_CREDS_SCRIPT:-"$(cd "$(dirname "$0")/.." && pwd)/api-creds"}
 LIST_SRC="$(cd "$(dirname "${SCRIPT}")" && pwd)/data/seclists-10k-most-common.txt"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT=$(mktemp -d)
 trap 'rm -rf "${ROOT}"' EXIT
 PW="correct horse battery"
@@ -840,12 +841,15 @@ t_added_reserved_names_refused() {
     seed secret
     local n err
     for n in PROMPT PROMPT2 RPROMPT RPS1 SPROMPT GCONV_PATH OPENSSL_CONF \
-             JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; do
+             JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS \
+             NODE_PATH OPENSSL_MODULES CLASSPATH PERLLIB LUA_PATH LUA_CPATH_5_4 \
+             GIT_SSH_COMMAND GIT_CONFIG_COUNT PAGER EDITOR; do
         err=$(printf '%s\n' "${PW}" | ac add "${n}" x 2>&1 >/dev/null) && return 1
         printf '%s' "${err}" | grep -q "${n} is reserved" || return 1
     done
     # A name that merely shares a prefix stays usable
-    printf '%s\n' "${PW}" | ac add PROMPTS x >/dev/null 2>&1
+    printf '%s\n' "${PW}" | ac add PROMPTS x >/dev/null 2>&1 || return 1
+    printf '%s\n' "${PW}" | ac add GIT_TOKEN x >/dev/null 2>&1
 }
 
 t_v0_reserved_name_error_is_quoted() {
@@ -972,6 +976,123 @@ t_passphrase_not_in_argv() {
     # The shims saw the blocklist lookup, so the check below means something
     grep -q 'grep -Fqix -f - ' "${T}/argv.log" || return 1
     ! grep -q -e starwars -e mystarwars "${T}/argv.log"
+}
+
+# --- installer ----------------------------------------------------------------
+
+# checkout_copy DIR: a checkout at DIR with the files install.sh needs
+checkout_copy() {
+    mkdir -p "$1/data"
+    cp "${REPO}/install.sh" "${REPO}/api-creds" "${REPO}/LICENSE" "${REPO}/THIRD_PARTY_NOTICES" "$1/"
+    cp "${LIST_SRC}" "$1/data/"
+}
+
+t_installer_installs_working_copy() {
+    new_env
+    local prefix="${T}/my prefix" src="${T}/my checkout" out
+    checkout_copy "${src}"
+    bash "${src}/install.sh" --prefix "${prefix}" >/dev/null 2>&1 || return 1
+    [ -L "${prefix}/bin/api-creds" ] && [ -x "${prefix}/lib/api-creds/api-creds" ] || return 1
+    # Readable by others like any installed program, also for a shared prefix
+    case $(ls -ld "${prefix}/lib/api-creds") in drwxr-xr-x*) ;; *) return 1 ;; esac
+    # Runs from the installed copy, not the checkout
+    rm -rf "${src}"
+    printf '%s\n%s\n' "${PW}" "${PW}" | "${prefix}/bin/api-creds" list >/dev/null 2>&1 || return 1
+    [ -e "${DATA}/.master.key.enc" ] || return 1
+    out=$("${prefix}/bin/api-creds" debug 2>/dev/null) || return 1
+    grep -q "common passwords: .*/my prefix/lib/api-creds/data/.* (ok)" <<< "${out}"
+}
+
+t_installer_upgrade_keeps_store() {
+    new_env
+    seed secret
+    local prefix="${T}/prefix" src="${T}/src"
+    checkout_copy "${src}"
+    bash "${src}/install.sh" --prefix "${prefix}" >/dev/null 2>&1 || return 1
+    printf '# upgraded\n' >> "${src}/api-creds"
+    PREFIX=${prefix} bash "${src}/install.sh" >/dev/null 2>&1 || return 1
+    tail -n 1 "${prefix}/lib/api-creds/api-creds" | grep -q '^# upgraded$' || return 1
+    # No staging or backup directories are left behind
+    [ "$(ls -A "${prefix}/lib")" = "api-creds" ] || return 1
+    [ "$(printf '%s\n' "${PW}" | "${prefix}/bin/api-creds" use FOO 2>/dev/null)" = "export FOO=secret" ]
+}
+
+t_installer_refuses_foreign_files() {
+    new_env
+    local prefix="${T}/prefix" src="${T}/src"
+    checkout_copy "${src}"
+    mkdir -p "${prefix}/bin" "${prefix}/lib/api-creds"
+    printf 'mine\n' > "${prefix}/lib/api-creds/notes"
+    ! bash "${src}/install.sh" --prefix "${prefix}" >/dev/null 2>&1 || return 1
+    [ "$(cat "${prefix}/lib/api-creds/notes")" = mine ] && [ ! -e "${prefix}/bin/api-creds" ] || return 1
+    ! bash "${src}/install.sh" --prefix "${prefix}" --uninstall >/dev/null 2>&1 || return 1
+    [ -e "${prefix}/lib/api-creds/notes" ] || return 1
+    rm -rf "${prefix}/lib/api-creds"
+    printf '#!/bin/sh\n' > "${prefix}/bin/api-creds"
+    ! bash "${src}/install.sh" --prefix "${prefix}" >/dev/null 2>&1 || return 1
+    [ "$(cat "${prefix}/bin/api-creds")" = '#!/bin/sh' ] && [ ! -e "${prefix}/lib/api-creds" ]
+}
+
+t_installer_refuses_altered_list() {
+    new_env
+    local prefix="${T}/prefix" src="${T}/src" err
+    checkout_copy "${src}"
+    printf 'extra\n' >> "${src}/data/seclists-10k-most-common.txt"
+    err=$(bash "${src}/install.sh" --prefix "${prefix}" 2>&1) && return 1
+    grep -q 'does not match the checksum' <<< "${err}" || return 1
+    [ ! -e "${prefix}/lib/api-creds" ] && [ ! -e "${prefix}/bin/api-creds" ] || return 1
+    rm "${src}/data/seclists-10k-most-common.txt"
+    ! bash "${src}/install.sh" --prefix "${prefix}" >/dev/null 2>&1 || return 1
+    [ ! -e "${prefix}/lib/api-creds" ]
+}
+
+# Directories next to the install that install.sh did not make are left alone
+t_installer_upgrade_spares_neighbours() {
+    new_env
+    local prefix="${T}/prefix" src="${T}/src" d
+    checkout_copy "${src}"
+    bash "${src}/install.sh" --prefix "${prefix}" >/dev/null 2>&1 || return 1
+    # exec keeps the PID, so $$ is the PID the installer sees
+    bash -c 'mkdir -p "$1/lib/api-creds.old.$$" && touch "$1/lib/api-creds.old.$$/sentinel" &&
+        exec bash "$2/install.sh" --prefix "$1"' _ "${prefix}" "${src}" >/dev/null 2>&1 || return 1
+    for d in "${prefix}"/lib/api-creds.old.*; do
+        [ -e "${d}/sentinel" ] || return 1
+    done
+    # No staging or backup directories are left behind
+    for d in "${prefix}"/lib/.[!.]*; do
+        [ ! -e "${d}" ] || return 1
+    done
+    [ -d "${prefix}/lib/api-creds" ]
+}
+
+t_custom_list_with_option_like_name() {
+    new_env
+    # A relative path that grep would otherwise read as an option
+    printf 'zebracrossing\n' > "${T}/--files-without-match"
+    local err
+    err=$(cd "${T}" && printf '%s\n%s\n' 'zebra-crossing-2024!' 'zebra-crossing-2024!' \
+        | API_CREDS_PASSWORD_LIST=--files-without-match ac list 2>&1 >/dev/null) && return 1
+    printf '%s' "${err}" | grep -q 'common password'
+}
+
+t_installer_refuses_store_directory() {
+    new_env
+    local src="${T}/src"
+    checkout_copy "${src}"
+    # PREFIX/lib/api-creds would be the store's data directory
+    ! XDG_DATA_HOME="${T}/p/lib" bash "${src}/install.sh" --prefix "${T}/p" >/dev/null 2>&1 || return 1
+    [ ! -e "${T}/p/lib/api-creds" ]
+}
+
+t_installer_uninstall_keeps_store() {
+    new_env
+    seed secret
+    local prefix="${T}/prefix" src="${T}/src"
+    checkout_copy "${src}"
+    bash "${src}/install.sh" --prefix "${prefix}" >/dev/null 2>&1 || return 1
+    bash "${src}/install.sh" --prefix "${prefix}" --uninstall >/dev/null 2>&1 || return 1
+    [ ! -e "${prefix}/lib/api-creds" ] && [ ! -L "${prefix}/bin/api-creds" ] || return 1
+    [ "$(printf '%s\n' "${PW}" | ac use FOO 2>/dev/null)" = "export FOO=secret" ]
 }
 
 for t in $(declare -F | awk '{print $3}' | grep "^t_${SMOKE_ONLY:-}"); do
